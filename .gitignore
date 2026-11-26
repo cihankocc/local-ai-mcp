@@ -1,0 +1,37 @@
+# Local runtime artifacts & SQLite stores (never commit user databases or compiled binaries)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Compiled CUDA / C / C++ native artifacts
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.so
+*.pyd
+cuda/*.dll
+cuda/*.lib
+cuda/*.exp
+cuda/*.obj
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Virtual environments & OS files
+.venv/
+venv/
+.env
+.DS_Store
+Thumbs.db
