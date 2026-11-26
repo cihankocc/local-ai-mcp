@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import runtimes
+from . import runtimes, ts_ast
 from .code_graph import (
     CODE_EXTS,
     PY_EXTS,
@@ -235,6 +235,9 @@ def _extract_symbols_for_text(text: str, rel_path: str, abs_path: str) -> list[d
     if ext in PY_EXTS:
         syms, _ = _extract_python_symbols(text, rel_path, abs_path)
         return syms
+    ts_res = ts_ast.extract_tree_sitter_symbols(text, rel_path, abs_path, ext)
+    if ts_res is not None:
+        return ts_res[0]
     syms, _ = _extract_regex_symbols(text, rel_path, abs_path, ext)
     return syms
 

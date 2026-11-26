@@ -97,6 +97,46 @@ def test_incremental_index_search_and_delete(tmp_path: Path) -> None:
     assert index.list_collections() == []
 
 
+def test_hybrid_rrf_exact_identifier_and_offline_bm25_fallback(tmp_path: Path) -> None:
+    docs_dir = tmp_path / "hybrid_docs"
+    docs_dir.mkdir()
+    (docs_dir / "proc_helper.py").write_text(
+        "CREATE_NO_WINDOW = 0x08000000\n"
+        "def spawn_silent():\n"
+        "    # avoids 0x800700e8 terminal popup\n"
+        "    return CREATE_NO_WINDOW\n",
+        encoding="utf-8",
+    )
+    (docs_dir / "other.py").write_text(
+        "def cosine_sim(a, b):\n"
+        "    return 1.0\n",
+        encoding="utf-8",
+    )
+
+    index = LocalRAGIndex(db_path=tmp_path / "hybrid_rag.sqlite", embed_fn=_keyword_embed)
+    res = index.index_directory(str(docs_dir), collection="hyb")
+    assert res["ok"] is True
+
+    hyb = index.search("0x800700e8 CREATE_NO_WINDOW", collection="hyb", top_k=2, mode="hybrid")
+    assert hyb["ok"] is True
+    assert hyb["count"] >= 1
+    assert hyb["hits"][0]["rel_path"] == "proc_helper.py"
+    assert hyb["hits"][0]["retrieval_mode"] == "hybrid_rrf"
+    assert hyb["hits"][0]["bm25_rank"] == 1
+
+    # Simulate offline embedder -> hybrid must gracefully degrade to FTS5 BM25
+    def broken_embed(texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("LM Studio offline")
+
+    offline_index = LocalRAGIndex(db_path=tmp_path / "hybrid_rag.sqlite", embed_fn=broken_embed)
+    bm25 = offline_index.search("0x800700e8", collection="hyb", top_k=2, mode="hybrid")
+    assert bm25["ok"] is True
+    assert bm25["mode"] == "bm25"
+    assert bm25["count"] >= 1
+    assert bm25["hits"][0]["rel_path"] == "proc_helper.py"
+    assert bm25["hits"][0]["retrieval_mode"] == "bm25"
+
+
 def test_rag_indexes_kotlin_shader_dart_ino_extensions(tmp_path: Path) -> None:
     proj = tmp_path / "polyglot_mix"
     proj.mkdir()

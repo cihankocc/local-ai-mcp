@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -211,6 +212,27 @@ class LocalRAGIndex:
                 );
                 CREATE INDEX IF NOT EXISTS idx_files_collection ON files(collection_id);
                 CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                    content,
+                    rel_path,
+                    tokenize="unicode61 tokenchars '_'"
+                );
+                CREATE TRIGGER IF NOT EXISTS trg_chunks_ai AFTER INSERT ON chunks BEGIN
+                    INSERT INTO chunks_fts(rowid, content, rel_path)
+                    VALUES (
+                        new.id,
+                        new.content,
+                        COALESCE((SELECT rel_path FROM files WHERE id = new.file_id), '')
+                    );
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_chunks_ad AFTER DELETE ON chunks BEGIN
+                    DELETE FROM chunks_fts WHERE rowid = old.id;
+                END;
+                INSERT INTO chunks_fts(rowid, content, rel_path)
+                SELECT c.id, c.content, f.rel_path
+                FROM chunks c
+                JOIN files f ON c.file_id = f.id
+                WHERE c.id NOT IN (SELECT rowid FROM chunks_fts);
                 """
             )
 
@@ -373,82 +395,221 @@ class LocalRAGIndex:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
 
+    @staticmethod
+    def _build_fts_query(query: str) -> tuple[str, list[str]]:
+        raw_tokens = re.findall(r"[A-Za-z0-9_]+", query)
+        fts_terms: list[str] = []
+        exact_tokens: list[str] = []
+        seen_fts: set[str] = set()
+        seen_exact: set[str] = set()
+
+        for tok in raw_tokens:
+            low = tok.lower()
+            if len(low) >= 2 and low not in seen_fts:
+                seen_fts.add(low)
+                fts_terms.append(f'"{low}"')
+            is_code_ident = (
+                low.startswith("0x")
+                or "_" in tok
+                or (len(tok) >= 4 and any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok))
+                or (tok.isupper() and len(tok) >= 3)
+            )
+            if is_code_ident and low not in seen_exact:
+                seen_exact.add(low)
+                exact_tokens.append(low)
+            for part in re.findall(r"[A-Za-z]+|[0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", tok.replace("_", " "))):
+                p_low = part.lower()
+                if len(p_low) >= 2 and p_low not in seen_fts:
+                    seen_fts.add(p_low)
+                    fts_terms.append(f'"{p_low}"')
+
+        return " OR ".join(fts_terms[:24]), exact_tokens[:8]
+
     def search(
         self,
         query: str,
         collection: str | None = None,
         top_k: int = 6,
+        mode: str = "hybrid",
+        rrf_k: int = 60,
     ) -> dict[str, Any]:
-        """Search indexed chunks by cosine similarity against a query embedding."""
+        """Search indexed chunks via SQLite FTS5 BM25 + dense vector RRF fusion."""
         t0 = time.perf_counter()
         if not query or not query.strip():
             return {"ok": False, "error": "query must not be empty", "hits": []}
 
-        q_vecs = self.embed_fn([f"search_query: {query.strip()}"])
-        q_vec = _normalize_vector(q_vecs[0])
+        q_clean = query.strip()
+        col_clean = collection.strip() if collection and collection.strip() else None
+        k = max(1, int(top_k))
+        candidate_cap = max(30, k * 6)
+        requested_mode = (mode or "hybrid").strip().lower()
+        if requested_mode not in {"hybrid", "dense", "bm25"}:
+            requested_mode = "hybrid"
 
-        sql = """
-            SELECT
-                c.start_line,
-                c.end_line,
-                c.content,
-                c.embedding,
-                f.abs_path,
-                f.rel_path,
-                col.name AS collection_name
-            FROM chunks c
-            JOIN files f ON c.file_id = f.id
-            JOIN collections col ON f.collection_id = col.id
-        """
-        params: tuple[Any, ...] = ()
-        if collection and collection.strip():
-            sql += " WHERE col.name = ?"
-            params = (collection.strip(),)
+        # 1. BM25 FTS5 retrieval (exact identifiers, error codes, symbol names)
+        bm25_rows_by_id: dict[int, sqlite3.Row] = {}
+        bm25_ranks: dict[int, int] = {}
+        fts_query, exact_tokens = self._build_fts_query(q_clean)
+        if requested_mode in {"hybrid", "bm25"} and fts_query:
+            bm25_sql = """
+                SELECT
+                    c.id AS chunk_id,
+                    c.start_line,
+                    c.end_line,
+                    c.content,
+                    f.abs_path,
+                    f.rel_path,
+                    col.name AS collection_name,
+                    bm25(chunks_fts, 1.0, 2.0) AS bm25_raw
+                FROM chunks_fts
+                JOIN chunks c ON chunks_fts.rowid = c.id
+                JOIN files f ON c.file_id = f.id
+                JOIN collections col ON f.collection_id = col.id
+                WHERE chunks_fts MATCH ?
+            """
+            bm25_params: list[Any] = [fts_query]
+            if col_clean:
+                bm25_sql += " AND col.name = ?"
+                bm25_params.append(col_clean)
+            bm25_sql += " ORDER BY bm25_raw ASC LIMIT ?"
+            bm25_params.append(candidate_cap)
+            try:
+                with self._connect() as conn:
+                    for rank_idx, row in enumerate(conn.execute(bm25_sql, tuple(bm25_params)).fetchall(), 1):
+                        cid = int(row["chunk_id"])
+                        bm25_rows_by_id[cid] = row
+                        bm25_ranks[cid] = rank_idx
+            except sqlite3.OperationalError:
+                pass
 
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+        # 2. Dense semantic retrieval (with clean BM25 fallback when embedder is offline)
+        dense_rows_by_id: dict[int, sqlite3.Row] = {}
+        dense_scores: dict[int, float] = {}
+        dense_ranks: dict[int, int] = {}
+        dense_ok = False
+        fallback_note: str | None = None
 
-        if not rows:
-            return {
+        if requested_mode in {"hybrid", "dense"}:
+            try:
+                q_vecs = self.embed_fn([f"search_query: {q_clean}"])
+                q_vec = _normalize_vector(q_vecs[0])
+                dense_ok = True
+            except Exception as exc:
+                if requested_mode == "dense":
+                    raise
+                fallback_note = f"Dense embedder unavailable ({exc}); served FTS5 BM25 results."
+
+        if dense_ok:
+            sql = """
+                SELECT
+                    c.id AS chunk_id,
+                    c.start_line,
+                    c.end_line,
+                    c.content,
+                    c.embedding,
+                    f.abs_path,
+                    f.rel_path,
+                    col.name AS collection_name
+                FROM chunks c
+                JOIN files f ON c.file_id = f.id
+                JOIN collections col ON f.collection_id = col.id
+            """
+            params: tuple[Any, ...] = ()
+            if col_clean:
+                sql += " WHERE col.name = ?"
+                params = (col_clean,)
+
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+
+            dim = q_vec.shape[0]
+            valid_rows: list[sqlite3.Row] = []
+            valid_vecs: list[np.ndarray] = []
+            for row in rows:
+                vec = np.frombuffer(row["embedding"], dtype=np.float32)
+                if vec.shape[0] == dim:
+                    valid_rows.append(row)
+                    valid_vecs.append(vec)
+
+            if valid_vecs:
+                matrix = np.vstack(valid_vecs)
+                scores = matrix @ q_vec
+                top_n = min(candidate_cap, len(valid_rows))
+                top_indices = np.argsort(scores)[::-1][:top_n]
+                for rank_idx, idx in enumerate(top_indices, 1):
+                    r = valid_rows[int(idx)]
+                    cid = int(r["chunk_id"])
+                    dense_rows_by_id[cid] = r
+                    dense_scores[cid] = float(scores[int(idx)])
+                    dense_ranks[cid] = rank_idx
+            elif requested_mode == "dense" and rows:
+                return {
+                    "ok": True,
+                    "query": query,
+                    "collection": collection,
+                    "mode": "dense",
+                    "count": 0,
+                    "hits": [],
+                    "note": f"No embeddings matched query dimension {dim}.",
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
+
+        # 3. Combine results via Reciprocal Rank Fusion (RRF) + exact-token boost
+        all_ids = list(dict.fromkeys([*dense_rows_by_id.keys(), *bm25_rows_by_id.keys()]))
+        if not all_ids:
+            out: dict[str, Any] = {
                 "ok": True,
                 "query": query,
                 "collection": collection,
+                "mode": "bm25" if (requested_mode == "bm25" or fallback_note) else requested_mode,
                 "count": 0,
                 "hits": [],
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             }
+            if fallback_note:
+                out["note"] = fallback_note
+            return out
 
-        dim = q_vec.shape[0]
-        valid_rows: list[sqlite3.Row] = []
-        valid_vecs: list[np.ndarray] = []
-        for row in rows:
-            vec = np.frombuffer(row["embedding"], dtype=np.float32)
-            if vec.shape[0] == dim:
-                valid_rows.append(row)
-                valid_vecs.append(vec)
+        effective_mode = (
+            "bm25"
+            if (requested_mode == "bm25" or not dense_ok)
+            else ("dense" if requested_mode == "dense" else "hybrid_rrf")
+        )
+        scored_items: list[tuple[float, int]] = []
+        k_rrf = max(1, int(rrf_k))
+        for cid in all_ids:
+            row_obj = dense_rows_by_id.get(cid) or bm25_rows_by_id[cid]
+            d_rank = dense_ranks.get(cid)
+            b_rank = bm25_ranks.get(cid)
 
-        if not valid_vecs:
-            return {
-                "ok": True,
-                "query": query,
-                "collection": collection,
-                "count": 0,
-                "hits": [],
-                "note": f"No embeddings matched query dimension {dim}.",
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            }
+            if effective_mode == "dense":
+                final_score = dense_scores[cid]
+            elif effective_mode == "bm25":
+                final_score = 1.0 / (k_rrf + float(b_rank or 1000))
+            else:
+                final_score = (1.0 / (k_rrf + float(d_rank)) if d_rank else 0.0) + (
+                    1.0 / (k_rrf + float(b_rank)) if b_rank else 0.0
+                )
 
-        matrix = np.vstack(valid_vecs)
-        scores = matrix @ q_vec
-        k = max(1, min(int(top_k), len(valid_rows)))
-        top_indices = np.argsort(scores)[::-1][:k]
+            if exact_tokens and effective_mode != "dense":
+                hay = (str(row_obj["rel_path"]) + "\n" + str(row_obj["content"])).lower()
+                matched_exact = sum(1 for tok in exact_tokens if tok in hay)
+                final_score += min(0.024, 0.008 * matched_exact)
 
+            scored_items.append((final_score, cid))
+
+        scored_items.sort(key=lambda item: item[0], reverse=True)
         hits = []
-        for idx in top_indices:
-            r = valid_rows[int(idx)]
+        for final_score, cid in scored_items[:k]:
+            r = dense_rows_by_id.get(cid) or bm25_rows_by_id[cid]
+            d_score = dense_scores.get(cid)
             hits.append(
                 {
-                    "score": round(float(scores[int(idx)]), 4),
+                    "score": round(float(final_score), 5 if effective_mode != "dense" else 4),
+                    "dense_score": round(float(d_score), 4) if d_score is not None else None,
+                    "dense_rank": dense_ranks.get(cid),
+                    "bm25_rank": bm25_ranks.get(cid),
+                    "retrieval_mode": effective_mode,
                     "collection": r["collection_name"],
                     "abs_path": r["abs_path"],
                     "rel_path": r["rel_path"],
@@ -458,14 +619,18 @@ class LocalRAGIndex:
                 }
             )
 
-        return {
+        res_dict: dict[str, Any] = {
             "ok": True,
             "query": query,
             "collection": collection,
+            "mode": requested_mode if effective_mode == "hybrid_rrf" else effective_mode,
             "count": len(hits),
             "hits": hits,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
+        if fallback_note:
+            res_dict["note"] = fallback_note
+        return res_dict
 
     def list_collections(self) -> list[dict[str, Any]]:
         """Return all indexed collections with file and chunk counts."""

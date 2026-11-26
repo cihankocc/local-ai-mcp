@@ -13,7 +13,17 @@ try:
 except ImportError:  # pragma: no cover - fallback for mcp < 2.0
     from mcp.server.fastmcp import FastMCP as MCPServer
 
-from . import code_graph, config, gpu_optimizer, memory, neurograph, rag, runtimes, workflow
+from . import (
+    code_graph,
+    config,
+    cpp_autotuner,
+    gpu_optimizer,
+    memory,
+    neurograph,
+    rag,
+    runtimes,
+    workflow,
+)
 
 mcp = MCPServer("local-ai", log_level="WARNING")
 _rag_index: rag.LocalRAGIndex | None = None
@@ -78,9 +88,10 @@ def rag_search(
     query: str,
     collection: str | None = None,
     top_k: int = 6,
+    mode: str = "hybrid",
 ) -> dict[str, Any]:
-    """Search indexed local files using semantic embeddings (nomic-embed-text-v1.5)."""
-    return _get_rag().search(query=query, collection=collection, top_k=top_k)
+    """Search indexed local files using SQLite FTS5 BM25 + nomic-embed hybrid RRF."""
+    return _get_rag().search(query=query, collection=collection, top_k=top_k, mode=mode)
 
 
 @mcp.tool()
@@ -394,6 +405,37 @@ def gpu_meta_optimize(
         objective_file=objective_file,
         objective_fn=objective_fn,
         seed=seed,
+    )
+
+
+@mcp.tool()
+def cpp_autotune(
+    code: str,
+    harness_code: str,
+    param_space: dict[str, list[int]],
+    lang: str = "cpp",
+    max_evals: int = 12,
+    bench_repeats: int = 5,
+    pin_cpu_core: int = 2,
+    strict_warnings: bool = False,
+    seed: int = 42,
+    record_to_memory: bool = False,
+    project: str = "",
+) -> dict[str, Any]:
+    """Closed-loop RTX 4050 CUDA surrogate + ASan/UBSan two-stage C/C++ `#define` autotuner."""
+    return cpp_autotuner.autotune_cpp_kernel(
+        code=code,
+        harness_code=harness_code,
+        param_space=param_space,
+        lang=lang,
+        max_evals=max_evals,
+        bench_repeats=bench_repeats,
+        pin_cpu_core=pin_cpu_core,
+        strict_warnings=strict_warnings,
+        seed=seed,
+        record_to_memory=record_to_memory,
+        project=project,
+        memory=_get_memory() if record_to_memory else None,
     )
 
 

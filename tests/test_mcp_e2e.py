@@ -44,6 +44,7 @@ EXPECTED_TOOLS = {
     "context_pack",
     "git_diff_impact",
     "gpu_meta_optimize",
+    "cpp_autotune",
 }
 
 
@@ -116,6 +117,8 @@ async def _run_e2e_checks(temp_rag_db: Path, temp_brain_db: Path) -> None:
             )
             assert search_data["ok"] is True
             assert search_data["count"] >= 1
+            assert search_data["mode"] == "hybrid"
+            assert search_data["hits"][0]["retrieval_mode"] == "hybrid_rrf"
             top_paths = [hit["rel_path"] for hit in search_data["hits"]]
             assert any("rag.py" in p for p in top_paths), f"rag.py missing in {top_paths}"
 

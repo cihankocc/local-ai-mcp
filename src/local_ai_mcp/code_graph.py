@@ -13,13 +13,28 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import config, runtimes
+from . import config, runtimes, ts_ast
 from .rag import IGNORED_DIRS, _normalize_vector
 
 PY_EXTS = {".py"}
 KOTLIN_EXTS = {".kt"}
 JS_EXTS = {".js", ".jsx", ".ts", ".tsx"}
-C_LIKE_EXTS = {".c", ".h", ".cpp", ".hpp", ".cc", ".hh", ".ino", ".cu", ".cuh", ".java", ".cs", ".dart"}
+C_LIKE_EXTS = {
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cc",
+    ".hh",
+    ".ino",
+    ".cu",
+    ".cuh",
+    ".java",
+    ".cs",
+    ".dart",
+    ".rs",
+    ".go",
+}
 CODE_EXTS = PY_EXTS | KOTLIN_EXTS | JS_EXTS | C_LIKE_EXTS
 
 NON_CALL_KEYWORDS = {
@@ -521,6 +536,7 @@ class CodeGraphIndex:
         all_raw_edges: list[tuple[str, str, str, float]] = []
         used_qualnames: set[str] = set()
         parsed_files = 0
+        parser_breakdown = {"python_ast": 0, "tree_sitter": 0, "regex": 0}
 
         for fpath in files:
             try:
@@ -538,8 +554,15 @@ class CodeGraphIndex:
 
             if ext in PY_EXTS:
                 syms, edges = _extract_python_symbols(text, rel_path, str(fpath))
+                parser_breakdown["python_ast"] += 1
             else:
-                syms, edges = _extract_regex_symbols(text, rel_path, str(fpath), ext)
+                ts_res = ts_ast.extract_tree_sitter_symbols(text, rel_path, str(fpath), ext)
+                if ts_res is not None:
+                    syms, edges = ts_res
+                    parser_breakdown["tree_sitter"] += 1
+                else:
+                    syms, edges = _extract_regex_symbols(text, rel_path, str(fpath), ext)
+                    parser_breakdown["regex"] += 1
 
             rename_map: dict[str, str] = {}
             for sym in syms:
@@ -686,6 +709,7 @@ class CodeGraphIndex:
             "project": proj_name,
             "root_path": str(root),
             "parsed_files": parsed_files,
+            "parser_breakdown": parser_breakdown,
             "symbols_count": len(all_symbols),
             "edges_count": len(edge_rows),
             "resolved_edges_count": resolved_count,

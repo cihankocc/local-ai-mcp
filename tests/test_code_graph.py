@@ -200,3 +200,80 @@ def test_incremental_embedding_cache_reuses_unchanged_symbols(tmp_path: Path) ->
     assert third["reused_embeddings"] == 1
     assert third["embedded_symbols"] == 1
     assert len(embed_calls) == 2
+
+
+def test_tree_sitter_ast_ignores_comments_and_extracts_polyglot(tmp_path: Path) -> None:
+    repo = tmp_path / "ts_polyglot"
+    repo.mkdir()
+
+    (repo / "kernel.cpp").write_text(
+        "void helper_impl() {}\n"
+        "class BaseEngine {};\n"
+        "class FastEngine : public BaseEngine {\n"
+        "public:\n"
+        "    void ghost_call() {}\n"
+        "    void step() {\n"
+        "        // ghost_call();\n"
+        "        const char* msg = \"ghost_call()\";\n"
+        "        (void)msg;\n"
+        "        helper_impl();\n"
+        "    }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (repo / "service.ts").write_text(
+        "class BaseSvc {}\n"
+        "class ApiSvc extends BaseSvc {\n"
+        "    handle(x: number) { return formatOut(x); }\n"
+        "}\n"
+        "const formatOut = (n: number) => `${n}`;\n",
+        encoding="utf-8",
+    )
+    (repo / "worker.rs").write_text(
+        "struct Worker {}\n"
+        "impl Worker {\n"
+        "    fn run(&self) { dispatch_job(); }\n"
+        "}\n"
+        "fn dispatch_job() {}\n",
+        encoding="utf-8",
+    )
+    (repo / "server.go").write_text(
+        "package main\n"
+        "type Hub struct{}\n"
+        "func (h *Hub) Start() { bootCore() }\n"
+        "func bootCore() {}\n",
+        encoding="utf-8",
+    )
+    (repo / "View.kt").write_text(
+        "open class BaseScreen\n"
+        "class HomeScreen : BaseScreen() {\n"
+        "    fun render() { drawFrame() }\n"
+        "    fun drawFrame() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    graph = CodeGraphIndex(db_path=tmp_path / "ts_brain.sqlite", embed_fn=_symbol_embed)
+    idx = graph.index_project(str(repo), project="ts_poly")
+    assert idx["ok"] is True
+    assert idx["parser_breakdown"]["tree_sitter"] >= 5
+
+    # Real callers extracted across C++, TypeScript, Rust, Go, Kotlin
+    b_cpp = graph.blast_radius("helper_impl", project="ts_poly", direction="callers")
+    assert any(item["name"] == "step" for item in b_cpp["impacted"])
+
+    # Commented-out and string-literal `ghost_call()` must NOT link to FastEngine.step
+    b_ghost = graph.blast_radius("ghost_call", project="ts_poly", direction="callers")
+    assert not any(item["name"] == "step" for item in b_ghost["impacted"])
+
+    b_rs = graph.blast_radius("dispatch_job", project="ts_poly", direction="callers")
+    assert any(item["name"] == "run" for item in b_rs["impacted"])
+
+    b_go = graph.blast_radius("bootCore", project="ts_poly", direction="callers")
+    assert any(item["name"] == "Start" for item in b_go["impacted"])
+
+    b_ts = graph.blast_radius("formatOut", project="ts_poly", direction="callers")
+    assert any(item["name"] == "handle" for item in b_ts["impacted"])
+
+    b_kt = graph.blast_radius("drawFrame", project="ts_poly", direction="callers")
+    assert any(item["name"] == "render" for item in b_kt["impacted"])
