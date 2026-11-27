@@ -281,10 +281,66 @@ def _load_cuda_dll() -> ctypes.CDLL | None:
             ctypes.c_void_p,
         ]
         lib.launch_warp_ballot_local.restype = ctypes.c_int
+
+        lib.launch_surrogate_woa_suggest.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.launch_surrogate_woa_suggest.restype = ctypes.c_int
         _CUDA_DLL_CACHE = lib
         return lib
     except Exception:
         return None
+
+
+def surrogate_woa_suggest_cuda(
+    dim: int,
+    upper_bounds: list[int],
+    observed_x: list[list[float]],
+    observed_y: list[float],
+    unvisited: list[tuple[int, ...]],
+    seed: int,
+    iterations: int = 30,
+) -> tuple[tuple[int, ...], str] | None:
+    """Run RTX 4050 CUDA C++ IDW+UCB surrogate WOA suggestion directly via warp_selection.dll (zero PyTorch)."""
+    if not observed_x or not observed_y or not unvisited or dim <= 0:
+        return None
+    dll = _load_cuda_dll()
+    if dll is None or not hasattr(dll, "launch_surrogate_woa_suggest"):
+        return None
+
+    obs_x_arr = np.ascontiguousarray(observed_x, dtype=np.float32)
+    obs_y_arr = np.ascontiguousarray(observed_y, dtype=np.float32)
+    ub_arr = np.ascontiguousarray(upper_bounds, dtype=np.int32)
+    unv_arr = np.ascontiguousarray(unvisited, dtype=np.int32)
+    best_idx = ctypes.c_int(0)
+
+    err = int(
+        dll.launch_surrogate_woa_suggest(
+            ctypes.c_void_p(obs_x_arr.ctypes.data),
+            ctypes.c_void_p(obs_y_arr.ctypes.data),
+            ctypes.c_int(int(obs_x_arr.shape[0])),
+            ctypes.c_int(int(dim)),
+            ctypes.c_void_p(ub_arr.ctypes.data),
+            ctypes.c_void_p(unv_arr.ctypes.data),
+            ctypes.c_int(int(unv_arr.shape[0])),
+            ctypes.c_uint(int(seed) & 0xFFFFFFFF),
+            ctypes.c_int(int(iterations)),
+            ctypes.byref(best_idx),
+        )
+    )
+    if err != 0:
+        return None
+    idx = max(0, min(len(unvisited) - 1, int(best_idx.value)))
+    return unvisited[idx], "cuda_warp_dll"
 
 
 def _xorshift32_np(x: np.ndarray) -> np.ndarray:

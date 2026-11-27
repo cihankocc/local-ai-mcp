@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import config, runtimes, ts_ast
+from . import config, native_core, runtimes, ts_ast
 
 ALLOWED_EXTENSIONS = {
     ".py",
@@ -733,13 +733,21 @@ class LocalRAGIndex:
                     self._vec_cache[col_clean] = (sig_key, valid_ids, matrix)
 
                 if matrix.shape[0] > 0:
-                    scores = matrix @ q_vec
                     top_n = min(candidate_cap, int(matrix.shape[0]))
-                    top_indices = np.argsort(scores)[::-1][:top_n]
-                    selected_pairs = [
-                        (int(valid_ids[int(idx)]), float(scores[int(idx)]))
-                        for idx in top_indices
-                    ]
+                    native_hits = native_core.cosine_topk_f32(matrix, q_vec, top_n)
+                    if native_hits is not None:
+                        top_idx_arr, top_sc_arr = native_hits
+                        selected_pairs = [
+                            (int(valid_ids[int(idx)]), float(sc))
+                            for idx, sc in zip(top_idx_arr, top_sc_arr)
+                        ]
+                    else:
+                        scores = matrix @ q_vec
+                        top_indices = np.argsort(scores)[::-1][:top_n]
+                        selected_pairs = [
+                            (int(valid_ids[int(idx)]), float(scores[int(idx)]))
+                            for idx in top_indices
+                        ]
                     sel_ids = [cid for cid, _ in selected_pairs]
                     placeholders = ",".join("?" for _ in sel_ids)
                     detail_rows = conn.execute(

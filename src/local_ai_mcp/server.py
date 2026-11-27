@@ -21,6 +21,7 @@ from . import (
     cuda_sandbox,
     gpu_optimizer,
     memory,
+    native_core,
     neurograph,
     rag,
     runtimes,
@@ -94,6 +95,7 @@ def local_ai_status() -> dict[str, Any]:
             "memory": _get_memory().stats(),
         },
         "gpu_optimizer": gpu_optimizer.get_gpu_optimizer_status(),
+        "native_core": native_core.get_native_core_status(),
         "cuda_sandbox": cuda_sandbox.get_cuda_sandbox_status(),
         "neurograph": neurograph.get_neurograph_status(),
     }
@@ -635,6 +637,7 @@ def local_ai_dashboard(
             "rag_collections": rag_idx.list_collections(),
             "code_graph_projects": projects,
             "memory_stats": mem.stats(),
+            "native_core": native_core.get_native_core_status(),
             "cuda_sandbox": cuda_sandbox.get_cuda_sandbox_status(),
             "two_stage_sandbox": neurograph.get_neurograph_status().get("two_stage_sandbox"),
         },

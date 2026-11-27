@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import config, runtimes, ts_ast
+from . import config, native_core, runtimes, ts_ast
 from .rag import IGNORED_DIRS, _normalize_vector
 
 PY_EXTS = {".py"}
@@ -488,6 +488,7 @@ class CodeGraphIndex:
         self.db_path = Path(db_path) if db_path is not None else config.BRAIN_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embed_fn = embed_fn or (lambda texts: runtimes.embed_texts(texts))
+        self._csr_cache: dict[int, tuple[float, dict[str, Any]]] = {}
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -894,6 +895,7 @@ class CodeGraphIndex:
                     edge_rows,
                 )
 
+        self._csr_cache.pop(project_id, None)
         return {
             "ok": True,
             "project": proj_name,
@@ -1154,6 +1156,59 @@ class CodeGraphIndex:
             rev.setdefault(dst, []).append((src, etype, w))
         return nodes, fwd, rev
 
+    def _get_project_csr(self, project_id: int) -> dict[str, Any]:
+        """Build or return cached CSR adjacency buffers for native C++ Dijkstra queries."""
+        with self._connect() as conn:
+            prow = conn.execute(
+                "SELECT updated_at FROM graph_projects WHERE id = ?", (project_id,)
+            ).fetchone()
+        updated_at = float(prow["updated_at"]) if prow is not None else 0.0
+        cached = self._csr_cache.get(project_id)
+        if cached is not None and cached[0] == updated_at:
+            return cached[1]
+
+        nodes, fwd, rev = self._load_project_graph(project_id)
+        dense_to_id = sorted(nodes.keys())
+        id_to_dense = {nid: i for i, nid in enumerate(dense_to_id)}
+        n = len(dense_to_id)
+
+        def _build_csr(adj_fn: Callable[[int], list[tuple[int, str, float]]]) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+            row_ptr = np.zeros((n + 1,), dtype=np.int32)
+            cols: list[int] = []
+            wts: list[float] = []
+            etypes: list[str] = []
+            for d_idx, nid in enumerate(dense_to_id):
+                for dst_id, etype, w in adj_fn(nid):
+                    dst_d = id_to_dense.get(dst_id)
+                    if dst_d is not None:
+                        cols.append(dst_d)
+                        wts.append(float(w))
+                        etypes.append(etype)
+                row_ptr[d_idx + 1] = len(cols)
+            return (
+                row_ptr,
+                np.asarray(cols, dtype=np.int32),
+                np.asarray(wts, dtype=np.float32),
+                etypes,
+            )
+
+        bundle = {
+            "nodes": nodes,
+            "fwd": fwd,
+            "rev": rev,
+            "dense_to_id": dense_to_id,
+            "id_to_dense": id_to_dense,
+            "csr_fwd": _build_csr(lambda nid: fwd.get(nid, [])),
+            "csr_rev": _build_csr(lambda nid: rev.get(nid, [])),
+            "csr_both": _build_csr(lambda nid: fwd.get(nid, []) + rev.get(nid, [])),
+            "csr_undir": _build_csr(
+                lambda nid: list(fwd.get(nid, []))
+                + [(p, f"{et}(rev)", w) for p, et, w in rev.get(nid, [])]
+            ),
+        }
+        self._csr_cache[project_id] = (updated_at, bundle)
+        return bundle
+
     def blast_radius(
         self,
         symbol_query: str,
@@ -1170,9 +1225,62 @@ class CodeGraphIndex:
         if dir_norm not in {"callers", "callees", "both"}:
             return {"ok": False, "error": f"Invalid direction '{direction}'. Use callers, callees, or both."}
 
-        nodes, fwd, rev = self._load_project_graph(int(target["project_id"]))
+        bundle = self._get_project_csr(int(target["project_id"]))
+        nodes = bundle["nodes"]
+        fwd = bundle["fwd"]
+        rev = bundle["rev"]
         target_id = int(target["id"])
         max_depth = max(1, int(max_depth))
+
+        csr_key = "csr_rev" if dir_norm == "callers" else ("csr_fwd" if dir_norm == "callees" else "csr_both")
+        rp, ci, wt, _ = bundle[csr_key]
+        dense_to_id = bundle["dense_to_id"]
+        id_to_dense = bundle["id_to_dense"]
+
+        native_res = native_core.dijkstra_blast_radius(
+            num_nodes=len(dense_to_id),
+            row_ptr=rp,
+            col_idx=ci,
+            weights=wt,
+            start_node=id_to_dense[target_id],
+            max_depth=max_depth,
+        )
+        if native_res is not None:
+            out_nodes, out_depths, out_costs, out_parents = native_res
+            start_d = id_to_dense[target_id]
+            raw_hits: list[tuple[float, int, str, int, list[int]]] = []
+            for d_node, depth, cost in zip(out_nodes, out_depths, out_costs):
+                dn = int(d_node)
+                nid = dense_to_id[dn]
+                chain: list[int] = []
+                cur = dn
+                guard = 0
+                while cur != -1 and guard <= max_depth + 2:
+                    chain.append(dense_to_id[cur])
+                    if cur == start_d:
+                        break
+                    cur = int(out_parents[cur])
+                    guard += 1
+                chain.reverse()
+                raw_hits.append((float(cost), int(depth), nodes[nid]["qualname"], nid, chain))
+            raw_hits.sort(key=lambda h: (h[0], h[1], h[2]))
+            impacted = []
+            for cost, depth, _, nid, path in raw_hits:
+                info = self._public_symbol(nodes[nid])
+                info["depth"] = depth
+                info["cost"] = round(cost, 3)
+                info["path"] = [nodes[pid]["qualname"] for pid in path]
+                impacted.append(info)
+            return {
+                "ok": True,
+                "project": target["project_name"],
+                "direction": dir_norm,
+                "match_mode": match_mode,
+                "max_depth": max_depth,
+                "target": self._public_symbol(target),
+                "impacted_count": len(impacted),
+                "impacted": impacted,
+            }
 
         def _neighbors(nid: int) -> list[tuple[int, str, float]]:
             if dir_norm == "callers":
@@ -1238,7 +1346,10 @@ class CodeGraphIndex:
         if target is None:
             return {"ok": False, "error": f"Target symbol '{target_query}' not found."}
 
-        nodes, fwd, rev = self._load_project_graph(int(source["project_id"]))
+        bundle = self._get_project_csr(int(source["project_id"]))
+        nodes = bundle["nodes"]
+        fwd = bundle["fwd"]
+        rev = bundle["rev"]
         src_id = int(source["id"])
         dst_id = int(target["id"])
 
@@ -1253,6 +1364,55 @@ class CodeGraphIndex:
                 "total_cost": 0.0,
                 "hops": 0,
                 "path": [self._public_symbol(source)],
+            }
+
+        dense_to_id = bundle["dense_to_id"]
+        id_to_dense = bundle["id_to_dense"]
+        n_nodes = len(dense_to_id)
+        rp_f, ci_f, wt_f, et_f = bundle["csr_fwd"]
+        native_fwd = native_core.dijkstra_shortest_path(
+            n_nodes, rp_f, ci_f, wt_f, id_to_dense[src_id], id_to_dense[dst_id]
+        )
+        if native_fwd is not None:
+            p_nodes, p_edges, p_cost = native_fwd
+            mode = "directed"
+            etypes_lookup = et_f
+            if len(p_nodes) == 0:
+                rp_u, ci_u, wt_u, et_u = bundle["csr_undir"]
+                native_undir = native_core.dijkstra_shortest_path(
+                    n_nodes, rp_u, ci_u, wt_u, id_to_dense[src_id], id_to_dense[dst_id]
+                )
+                if native_undir is not None and len(native_undir[0]) > 0:
+                    p_nodes, p_edges, p_cost = native_undir
+                    mode = "undirected"
+                    etypes_lookup = et_u
+            if len(p_nodes) == 0:
+                return {
+                    "ok": True,
+                    "found": False,
+                    "mode": "none",
+                    "project": source["project_name"],
+                    "source": self._public_symbol(source),
+                    "target": self._public_symbol(target),
+                    "path": [],
+                }
+            path_nodes = []
+            for dn, eidx in zip(p_nodes, p_edges):
+                nid = dense_to_id[int(dn)]
+                item = self._public_symbol(nodes[nid])
+                ei = int(eidx)
+                item["via_edge"] = etypes_lookup[ei] if ei >= 0 else None
+                path_nodes.append(item)
+            return {
+                "ok": True,
+                "found": True,
+                "mode": mode,
+                "project": source["project_name"],
+                "source_match": src_mode,
+                "target_match": dst_mode,
+                "total_cost": round(float(p_cost), 3),
+                "hops": max(0, len(path_nodes) - 1),
+                "path": path_nodes,
             }
 
         def _dijkstra(undirected: bool) -> tuple[float, list[tuple[int, str | None]]] | None:

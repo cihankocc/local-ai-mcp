@@ -4,15 +4,15 @@ Antigravity ajanını doğrudan yereldeki **NVIDIA GPU (6 GB VRAM)** donanımın
 
 ## Piyasadakilerden Farkı ve Mimari Katmanlar
 
-1. **Hibrit SQLite WAL + FTS5 BM25 + AST-Bilinçli Yoğun Vektör RRF Arama (`LM Studio` + `nomic-embed-text-v1.5`)**
-   - Kod dosyalarını kör satır pencereleri yerine **Python `ast` / Tree-sitter sembol sınırlarından** böler, değişen sembollerin başlık bilgisini embedding kartına ekler, `.ino` dahil 12+ dili destekler (`1 MB` sınırına kadar).
-   - SQLite **WAL modu**, dosya bazlı `sha256` artımlı indeksleme, toplu embedding kuyruğu ve bellek-içi vektör matrisi önbelleğiyle aramaları hızlandırır (`rag_search(..., mode="hybrid")`); LM Studio çevrimdışıyken otomatik BM25'e düşer.
-2. **Gerçek Çok Dilli Tree-sitter AST Çağrı Grafı (`data/brain.sqlite`)**
-   - Python (`ast`) ve **C, C++/CUDA/Arduino (`.ino`), Kotlin, JS/TS/TSX, Java, C#, Rust, Go, Dart** (`Tree-sitter`) dosyalarını `sha256` önbelleğiyle artımlı analiz eder (yorum/string içi sahte çağrıları elemez; nitelikli `obj.method`/`Ns::fn` hedeflerini disambigüe eder; sınıf içi işlevleri `method` olarak sınıflar).
-   - **Dijkstra** tabanlı `code_graph_blast_radius` / `code_graph_path` / `git_diff_impact` (silinen semboller + `broken_callers`) + çevrimdışı sözlüksel fallback sunar.
-3. **RTX 4050 CUDA Kernel Verifier & Autotuner (`cuda_verify_kernel`, `cuda_autotune`)**
-   - Yerel `nvcc --ptxas-options=-v` + MSVC BuildTools ile `.cu` çekirdeklerini aktif `sm_XX` mimarisine göre derler; thread başına **register sayısı**, **stack/local spill byte'ları**, **shared memory**, **teorik SM doluluğu (%)** ve `cudaEventElapsedTime` mikrosaniye kıyaslamasını çıkarır.
-   - `#define` makro uzayını (`BLOCK_SIZE`, `TILE`, `UNROLL`) doğruluk kapısı + RTX 4050 CUDA WOA surrogate ile otomatik optimize eder.
+1. **Hibrit C++20/AVX2/OpenMP (`native_core.dll`) + SQLite WAL + FTS5 BM25 RAG**
+   - Kod dosyalarını **Python `ast` / Tree-sitter sembol sınırlarından** böler, değişen sembollerin başlık bilgisini embedding kartına ekler, `.ino` dahil 12+ dili destekler.
+   - SQLite **WAL modu**, dosya bazlı `sha256`, bellek-içi vektör matrisi + LRU sorgu önbelleği ve **C++20 AVX2/OpenMP Top-K (`native_cosine_topk_f32` / `int8`)** çekirdeğiyle aramaları milisaniyelere indirir; LM Studio çevrimdışıyken otomatik BM25'e düşer.
+2. **Gerçek Çok Dilli Tree-sitter AST + Native C++20 CSR Dijkstra Çağrı Grafı (`data/brain.sqlite`)**
+   - Python (`ast`) ve **C, C++/CUDA/Arduino (`.ino`), Kotlin, JS/TS/TSX, Java, C#, Rust, Go, Dart** (`Tree-sitter`) dosyalarını `sha256` önbelleği + ithalat (`import`/`#include`) bağlamıyla artımlı analiz eder.
+   - **C++20 CSR binary-heap Dijkstra (`native_dijkstra_blast_radius` / `native_dijkstra_shortest_path`)** ile etki alanı ve en kısa çağrı yolu analizini milisaniyenin altında çalıştırır.
+3. **RTX 4050 CUDA Kernel Verifier & Saf CUDA C++ Autotuner (`cuda_verify_kernel`, `cuda_autotune`)**
+   - Önbellekli MSVC x64 ortamıyla `nvcc --ptxas-options=-v` derler; **register sayısı**, **stack/local spill**, **shared memory**, **teorik SM doluluğu (%)** ve `cudaEventElapsedTime` süresini ölçer.
+   - **PyTorch bağımlılığı olmadan saf CUDA C++ (`launch_surrogate_woa_suggest`)** üzerinde IDW+UCB + warp-seçimli WOA (`warp_selection.cu`) ile paralel keşif + seri zamanlama yapar.
 4. **Kapalı Döngü CUDA Surrogate + 2 Aşamalı WSL GCC 15.2 C/C++ Autotuner (`cpp_autotune`)**
    - WSL GCC 15.2 **1. Aşama Güvenlik Kapısı** (`-O1 -Wall -Wextra -fsanitize=address,undefined`) ve **2. Aşama Temiz `-O3 -march=native`** (`taskset` + SIMD ASM sayımı) ölçümlerini GPU üzerinde **CUDA warp-seçimli WOA (`warp_selection.cu`)** surrogate ile birleştirir.
 5. **Antigravity İnteraktif MCP App Kontrol Paneli (`local_ai_dashboard`)**

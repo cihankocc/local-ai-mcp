@@ -27,66 +27,34 @@ def _surrogate_suggest_next(
     unvisited: list[tuple[int, ...]],
     seed: int,
 ) -> tuple[tuple[int, ...], str]:
-    """Run RTX 4050 CUDA WOA over an IDW+UCB surrogate fitted on verified timing runs."""
-    import torch
+    """Run RTX 4050 pure-CUDA C++ WOA over an IDW+UCB surrogate (zero PyTorch), with NumPy fallback."""
+    cuda_pick = gpu_optimizer.surrogate_woa_suggest_cuda(
+        dim=dim,
+        upper_bounds=upper_bounds,
+        observed_x=observed_x,
+        observed_y=observed_y,
+        unvisited=unvisited,
+        seed=seed,
+        iterations=30,
+    )
+    if cuda_pick is not None:
+        return cuda_pick
 
-    use_cuda = torch.cuda.is_available()
-    device = torch.device("cuda:0" if use_cuda else "cpu")
-    try:
-        torch.manual_seed(int(seed))
-        if use_cuda:
-            torch.cuda.init()
-            torch.cuda.manual_seed_all(int(seed))
+    import numpy as np
 
-        x_obs = torch.tensor(observed_x, dtype=torch.float32, device=device)
-        y_obs = torch.tensor(observed_y, dtype=torch.float32, device=device)
-        y_span = float(torch.std(y_obs).item()) if len(observed_y) > 1 else max(1.0, float(observed_y[0]) * 0.1)
-        ucb_beta = max(0.05, 0.15 * y_span)
-
-        def eval_surrogate(pos: Any) -> Any:
-            diff = pos.unsqueeze(1) - x_obs.unsqueeze(0)
-            dist2 = (diff * diff).sum(dim=-1)
-            weights = 1.0 / (dist2 + 1e-3)
-            pred = (weights * y_obs.unsqueeze(0)).sum(dim=-1) / weights.sum(dim=-1)
-            min_dist = torch.sqrt(dist2.min(dim=-1).values + 1e-6)
-            return pred - ucb_beta * min_dist
-
-        lb = torch.zeros((1, dim), dtype=torch.float32, device=device)
-        ub = torch.tensor([float(u) for u in upper_bounds], dtype=torch.float32, device=device).unsqueeze(0)
-        n = 128
-        pos = lb + torch.rand((n, dim), dtype=torch.float32, device=device) * (ub - lb)
-        obj = eval_surrogate(pos)
-        _, best_pos, _, backend_used = gpu_optimizer._run_woa(
-            pos,
-            obj,
-            eval_surrogate,
-            lb,
-            ub,
-            selection="migration",
-            iterations=30,
-            rho=1.0 / 32.0,
-            seed=seed,
-        )
-
-        cand = tuple(
-            max(0, min(upper_bounds[d], int(round(best_pos[d]))))
-            for d in range(dim)
-        )
-        unvisited_set = set(unvisited)
-        if cand in unvisited_set:
-            return cand, backend_used
-
-        cand_tensor = torch.tensor(
-            [[float(v) for v in tup] for tup in unvisited],
-            dtype=torch.float32,
-            device=device,
-        )
-        scores = eval_surrogate(cand_tensor)
-        best_idx = int(torch.argmin(scores).item())
-        return unvisited[best_idx], backend_used
-    finally:
-        if use_cuda:
-            torch.cuda.empty_cache()
+    x_obs = np.asarray(observed_x, dtype=np.float32)
+    y_obs = np.asarray(observed_y, dtype=np.float32)
+    y_span = float(np.std(y_obs)) if len(observed_y) > 1 else max(1.0, float(observed_y[0]) * 0.1)
+    ucb_beta = max(0.05, 0.15 * y_span)
+    cand_arr = np.asarray(unvisited, dtype=np.float32)
+    diff = cand_arr[:, None, :] - x_obs[None, :, :]
+    dist2 = np.sum(diff * diff, axis=-1)
+    weights = 1.0 / (dist2 + 1e-3)
+    pred = np.sum(weights * y_obs[None, :], axis=-1) / np.sum(weights, axis=-1)
+    min_dist = np.sqrt(np.min(dist2, axis=-1) + 1e-6)
+    scores = pred - ucb_beta * min_dist
+    best_idx = int(np.argmin(scores))
+    return unvisited[best_idx], "numpy_fallback"
 
 
 def autotune_cpp_kernel(
