@@ -147,6 +147,57 @@ def _find_matching_brace(text: str, open_brace_idx: int) -> int:
     return _find_matching_delim(text, open_brace_idx, "{", "}")
 
 
+def _extract_file_imports(text: str, ext: str) -> list[str]:
+    """Extract normalized imported module stems / symbol names from Python or polyglot source."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        clean = tok.strip().lower()
+        if clean and len(clean) >= 2 and clean not in seen:
+            seen.add(clean)
+            found.append(clean)
+
+    ext_low = ext.lower()
+    if ext_low in PY_EXTS:
+        try:
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        for p in parts[-2:]:
+                            _add(p)
+                        if alias.asname:
+                            _add(alias.asname)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        for p in node.module.split(".")[-2:]:
+                            _add(p)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            _add(alias.name)
+                        if alias.asname:
+                            _add(alias.asname)
+            return found
+        except SyntaxError:
+            pass
+
+    for m in re.finditer(r'^\s*#include\s+"([^"]+)"', text, flags=re.MULTILINE):
+        _add(Path(m.group(1)).stem)
+    for m in re.finditer(r"^\s*import\s+([A-Za-z0-9_.]+)", text, flags=re.MULTILINE):
+        parts = [p for p in m.group(1).split(".") if p and p != "*"]
+        for p in parts[-2:]:
+            _add(p)
+    for m in re.finditer(r"""import\s+(?:[^'"]+?)\s+from\s+['"]([^'"]+)['"]""", text):
+        _add(Path(m.group(1)).stem)
+    for m in re.finditer(r"^\s*(?:use|using)\s+([A-Za-z0-9_.:]+)", text, flags=re.MULTILINE):
+        parts = [p for p in re.split(r"[.:]+", m.group(1)) if p]
+        for p in parts[-2:]:
+            _add(p)
+    return found
+
+
 def _extract_python_symbols(
     text: str, rel_path: str, abs_path: str
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str, str, float]]]:
@@ -466,6 +517,7 @@ class CodeGraphIndex:
                     parser_used TEXT NOT NULL,
                     symbols_json TEXT NOT NULL,
                     edges_json TEXT NOT NULL,
+                    imports_json TEXT NOT NULL DEFAULT '[]',
                     UNIQUE(project_id, rel_path)
                 );
                 CREATE TABLE IF NOT EXISTS graph_symbols (
@@ -499,6 +551,10 @@ class CodeGraphIndex:
                 CREATE INDEX IF NOT EXISTS idx_gedge_dst ON graph_edges(dst_symbol_id);
                 """
             )
+            gf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(graph_files)").fetchall()}
+            if "imports_json" not in gf_cols:
+                conn.execute("ALTER TABLE graph_files ADD COLUMN imports_json TEXT NOT NULL DEFAULT '[]'")
+                conn.execute("DELETE FROM graph_files")
 
     def _collect_code_files(self, root: Path, max_files: int) -> list[Path]:
         files: list[Path] = []
@@ -550,7 +606,7 @@ class CodeGraphIndex:
 
         existing_id: int | None = None
         existing_root: str | None = None
-        cached_files_map: dict[str, tuple[str, str, str, str]] = {}
+        cached_files_map: dict[str, tuple[str, str, str, str, list[str]]] = {}
         cached_vecs: dict[str, bytes] = {}
         with self._connect() as conn:
             existing_row = conn.execute(
@@ -560,7 +616,7 @@ class CodeGraphIndex:
                 existing_id = int(existing_row["id"])
                 existing_root = str(existing_row["root_path"])
                 for gf in conn.execute(
-                    "SELECT rel_path, sha256, parser_used, symbols_json, edges_json FROM graph_files WHERE project_id = ?",
+                    "SELECT rel_path, sha256, parser_used, symbols_json, edges_json, imports_json FROM graph_files WHERE project_id = ?",
                     (existing_id,),
                 ).fetchall():
                     cached_files_map[str(gf["rel_path"])] = (
@@ -568,6 +624,7 @@ class CodeGraphIndex:
                         str(gf["parser_used"]),
                         str(gf["symbols_json"]),
                         str(gf["edges_json"]),
+                        list(json.loads(gf["imports_json"] or "[]")),
                     )
                 for old in conn.execute(
                     """
@@ -580,13 +637,14 @@ class CodeGraphIndex:
 
         all_symbols: list[dict[str, Any]] = []
         all_raw_edges: list[tuple[str, str, str, float]] = []
+        rel_to_imports: dict[str, set[str]] = {}
         used_qualnames: set[str] = set()
         parsed_files = 0
         reparsed_files = 0
         cached_files = 0
         parser_breakdown = {"python_ast": 0, "tree_sitter": 0, "regex": 0}
         seen_rel_paths: set[str] = set()
-        upserted_file_cache: list[tuple[str, str, str, str, str]] = []
+        upserted_file_cache: list[tuple[str, str, str, str, str, str]] = []
 
         for fpath in files:
             try:
@@ -611,12 +669,14 @@ class CodeGraphIndex:
                 parser_used = cached_entry[1]
                 syms = json.loads(cached_entry[2])
                 edges = [tuple(e) for e in json.loads(cached_entry[3])]
+                imports_list = cached_entry[4]
                 if parser_used in parser_breakdown:
                     parser_breakdown[parser_used] += 1
                 cached_files += 1
             else:
                 text = raw.decode("utf-8", errors="replace")
                 ext = fpath.suffix.lower()
+                imports_list = _extract_file_imports(text, ext)
                 if ext in PY_EXTS:
                     syms, edges = _extract_python_symbols(text, rel_path, str(fpath))
                     parser_used = "python_ast"
@@ -637,8 +697,11 @@ class CodeGraphIndex:
                         parser_used,
                         json.dumps(syms, ensure_ascii=False),
                         json.dumps(edges, ensure_ascii=False),
+                        json.dumps(imports_list, ensure_ascii=False),
                     )
                 )
+
+            rel_to_imports[rel_path] = set(imports_list)
 
             rename_map: dict[str, str] = {}
             for sym in syms:
@@ -749,13 +812,14 @@ class CodeGraphIndex:
                 conn.executemany(
                     """
                     INSERT INTO graph_files(
-                        project_id, rel_path, sha256, parser_used, symbols_json, edges_json
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        project_id, rel_path, sha256, parser_used, symbols_json, edges_json, imports_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(project_id, rel_path) DO UPDATE SET
                         sha256 = excluded.sha256,
                         parser_used = excluded.parser_used,
                         symbols_json = excluded.symbols_json,
-                        edges_json = excluded.edges_json
+                        edges_json = excluded.edges_json,
+                        imports_json = excluded.imports_json
                     """,
                     [(project_id, *item) for item in upserted_file_cache],
                 )
@@ -803,7 +867,12 @@ class CodeGraphIndex:
                     continue
                 src_rel = qual_to_rel[src_q]
                 dst_id = self._resolve_edge_target(
-                    dst_name, src_rel, src_q, qual_to_id, name_to_entries
+                    dst_name,
+                    src_rel,
+                    src_q,
+                    rel_to_imports.get(src_rel, set()),
+                    qual_to_id,
+                    name_to_entries,
                 )
                 if dst_id == src_id:
                     continue
@@ -846,6 +915,7 @@ class CodeGraphIndex:
         dst_name: str,
         src_rel: str,
         src_qual: str,
+        src_imports: set[str],
         qual_to_id: dict[str, int],
         name_to_entries: dict[str, list[tuple[int, str, str]]],
     ) -> int | None:
@@ -857,7 +927,6 @@ class CodeGraphIndex:
         if len(suffix_hits) == 1:
             return suffix_hits[0][0]
         if len(suffix_hits) > 1:
-            # Prefer same file if multiple modules end with `.qual.method`
             for sid, q in suffix_hits:
                 if Path(src_rel).stem == q.split(".", 1)[0]:
                     return sid
@@ -870,6 +939,17 @@ class CodeGraphIndex:
 
         src_class = src_qual.rsplit(".", 1)[0] if "." in src_qual else ""
         src_dir = Path(src_rel).parent.as_posix()
+
+        def _import_match() -> int | None:
+            if not src_imports:
+                return None
+            imp_hits = [
+                sid
+                for sid, rel, qname in candidates
+                if Path(rel).stem.lower() in src_imports
+                or any(seg.lower() in src_imports for seg in qname.split(".")[:-1])
+            ]
+            return imp_hits[0] if len(imp_hits) == 1 else None
 
         if len(parts) >= 2:
             qual = parts[-2]
@@ -886,9 +966,9 @@ class CodeGraphIndex:
                 same_file = [sid for sid, rel, _ in candidates if rel == src_rel]
                 if len(same_file) == 1:
                     return same_file[0]
-                return same_file[0] if same_file else None
+                return same_file[0] if same_file else _import_match()
 
-            # Named qualifier: match file stem, enclosing class/namespace segment, or unique symbol
+            # Named qualifier: match file stem, enclosing class/namespace segment, import hint, or unique symbol
             file_matches = [
                 sid for sid, rel, _ in candidates if Path(rel).stem.lower() == qual_low
             ]
@@ -905,9 +985,12 @@ class CodeGraphIndex:
                 return file_matches[0]
             if seg_matches:
                 return seg_matches[0]
+            imp_id = _import_match()
+            if imp_id is not None:
+                return imp_id
             return candidates[0][0] if len(candidates) == 1 else None
 
-        # Unqualified call: same enclosing class -> same file -> unique project symbol -> unique dir symbol
+        # Unqualified call: same class -> same file -> unique symbol -> unique import match -> unique dir symbol
         if src_class:
             same_class = [
                 sid
@@ -923,6 +1006,10 @@ class CodeGraphIndex:
 
         if len(candidates) == 1:
             return candidates[0][0]
+
+        imp_id = _import_match()
+        if imp_id is not None:
+            return imp_id
 
         same_dir = [
             sid for sid, rel, _ in candidates if Path(rel).parent.as_posix() == src_dir

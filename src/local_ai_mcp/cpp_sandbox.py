@@ -53,6 +53,10 @@ _PACKED_SIMD_PATTERN = re.compile(
 )
 _BRANCH_PATTERN = re.compile(r"^(?:j[a-z]{1,4}|jmp)\b", re.IGNORECASE)
 _CALL_PATTERN = re.compile(r"^call[lq]?\b", re.IGNORECASE)
+_STACK_SPILL_PATTERN = re.compile(
+    r"^v?(?:mov|fld|fstp|push|pop)[a-z0-9]*\b.*\[(?:rbp|rsp|ebp|esp)\s*[-+]",
+    re.IGNORECASE,
+)
 _WARNING_LINE_PATTERN = re.compile(r":\s*warning:", re.IGNORECASE)
 _SANITIZER_ERR_PATTERN = re.compile(
     r"runtime error:|ERROR:\s*(?:AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer)",
@@ -67,6 +71,8 @@ class AssemblyMetrics:
     calls: int = 0
     simd_ops: int = 0
     memory_ops: int = 0
+    stack_spills: int = 0
+    text_bytes: int = 0
     branch_ratio: float = 0.0
     simd_ratio: float = 0.0
     sample_asm: str = ""
@@ -226,7 +232,7 @@ def _compute_iqr_pct(samples: list[float], median_val: float) -> float:
     return round(((qs[2] - qs[0]) / median_val) * 100.0, 2)
 
 
-def _parse_intel_assembly(asm_text: str) -> tuple[AssemblyMetrics, int]:
+def _parse_intel_assembly(asm_text: str, text_bytes: int = 0) -> tuple[AssemblyMetrics, int]:
     """Parse Intel-syntax GCC assembly emitted for the isolated candidate TU."""
     instr_lines: list[str] = []
     for raw in asm_text.splitlines():
@@ -239,6 +245,7 @@ def _parse_intel_assembly(asm_text: str) -> tuple[AssemblyMetrics, int]:
     branches = 0
     calls = 0
     memory_ops = 0
+    stack_spills = 0
     packed_simd = 0
 
     for line in instr_lines:
@@ -248,6 +255,8 @@ def _parse_intel_assembly(asm_text: str) -> tuple[AssemblyMetrics, int]:
             calls += 1
         if "[" in line:
             memory_ops += 1
+            if _STACK_SPILL_PATTERN.match(line):
+                stack_spills += 1
         if _PACKED_SIMD_PATTERN.search(line):
             packed_simd += 1
 
@@ -259,6 +268,8 @@ def _parse_intel_assembly(asm_text: str) -> tuple[AssemblyMetrics, int]:
         calls=calls,
         simd_ops=packed_simd,
         memory_ops=memory_ops,
+        stack_spills=stack_spills,
+        text_bytes=int(text_bytes),
         branch_ratio=branch_ratio,
         simd_ratio=simd_ratio,
         sample_asm="\n".join(instr_lines[:25]),
@@ -356,6 +367,7 @@ def _evaluate_candidate_in_wsl(
     m_s1r_rc = f"__{tag}_S1R_RC__"
     m_s1r_out = f"__{tag}_S1R_OUT__"
     m_s2c_rc = f"__{tag}_S2C_RC__"
+    m_s2_size = f"__{tag}_S2_SIZE__"
     m_s2_vec = f"__{tag}_S2_VEC__"
     m_s2_asm = f"__{tag}_S2_ASM__"
     m_s2_bench = f"__{tag}_S2_BENCH__"
@@ -539,7 +551,20 @@ S2B_RC=0
 if [ $S2C_RC -eq 0 ] && [ $S2B_RC -ne 0 ]; then
     S2C_RC=$S2B_RC
 fi
+SIZE_TEXT=0
+if [ $S2C_RC -eq 0 ]; then
+    OBJ_FILE="$D/cand_bench.o"
+    if [ ! -f "$OBJ_FILE" ]; then
+        OBJ_FILE="$D/cand_o3.o"
+        timeout {compile_timeout_s}s {compiler} {std_flag} -O3 -march=native -c "$D/cand.{ext}" -o "$OBJ_FILE" >/dev/null 2>&1 || true
+    fi
+    if [ -f "$OBJ_FILE" ] && command -v size >/dev/null 2>&1; then
+        SIZE_TEXT=$(size "$OBJ_FILE" 2>/dev/null | awk 'NR==2{{print $1}}' || echo 0)
+    fi
+fi
 echo "$S2C_RC"
+echo "{m_s2_size}"
+echo "$SIZE_TEXT"
 echo "{m_s2_vec}"
 cat "$D/s2vec.log" "$D/s2link.log" 2>/dev/null || true
 echo "{m_s2_asm}"
@@ -658,7 +683,8 @@ echo "{m_end}"
     )
 
     # Parse Stage 2 Clean -O3 Results
-    s2c_rc_str = _parse_section(output, m_s2c_rc, m_s2_vec)
+    s2c_rc_str = _parse_section(output, m_s2c_rc, m_s2_size)
+    s2_size_str = _parse_section(output, m_s2_size, m_s2_vec)
     s2_vec_log = _parse_section(output, m_s2_vec, m_s2_asm)
     asm_text = _parse_section(output, m_s2_asm, m_s2_bench)
     bench_raw = _parse_section(output, m_s2_bench, m_end)
@@ -687,7 +713,11 @@ echo "{m_end}"
 
     vec_opt_lines = [ln for ln in s2_vec_log.splitlines() if "optimized: loop vectorized" in ln.lower()]
     vec_missed_lines = [ln for ln in s2_vec_log.splitlines() if "missed:" in ln.lower()]
-    asm_metrics, packed_simd = _parse_intel_assembly(asm_text)
+    try:
+        text_bytes = int(s2_size_str.strip() or "0")
+    except ValueError:
+        text_bytes = 0
+    asm_metrics, packed_simd = _parse_intel_assembly(asm_text, text_bytes=text_bytes)
 
     bench_info: dict[str, Any] | None = None
     if do_bench:
@@ -763,6 +793,8 @@ echo "{m_end}"
         "missed_vec_notes": _trim_lines("\n".join(vec_missed_lines), max_lines=6, max_chars=500),
         "packed_simd_insns": packed_simd,
         "asm_lines": asm_metrics.total_instructions,
+        "stack_spills": asm_metrics.stack_spills,
+        "text_bytes": asm_metrics.text_bytes,
         "assembly": asdict(asm_metrics),
         "benchmark": bench_info,
     }
@@ -939,3 +971,374 @@ def verify_two_stage(
                 }
 
     return cand_res
+
+
+def evaluate_cpp_batch_two_stage(
+    candidates: list[str],
+    lang: str = "cpp",
+    harness_code: str = "",
+    strict_warnings: bool = False,
+    bench_repeats: int = 5,
+    pin_cpu_core: int = 2,
+    compile_timeout_s: int = 20,
+    run_timeout_s: int = 10,
+) -> list[dict[str, Any]]:
+    """Compile a batch of C/C++ candidates in parallel inside WSL, then verify/benchmark strictly serially."""
+    if not candidates:
+        return []
+    if len(candidates) == 1 or not harness_code or not harness_code.strip():
+        return [
+            verify_two_stage(
+                code=c,
+                lang=lang,
+                execute_if_main=True,
+                strict_warnings=strict_warnings,
+                benchmark=True,
+                bench_repeats=bench_repeats,
+                pin_cpu_core=pin_cpu_core,
+                harness_code=harness_code or None,
+                compile_timeout_s=compile_timeout_s,
+                run_timeout_s=run_timeout_s,
+            )
+            for c in candidates
+        ]
+
+    status = get_two_stage_sandbox_status()
+    if not status.get("available"):
+        raise RuntimeError(status.get("error") or "WSL GCC toolchain is unavailable.")
+
+    repeats = max(3, min(21, int(bench_repeats)))
+    c_to = max(5, int(compile_timeout_s))
+    r_to = max(2, int(run_timeout_s))
+    first_lang, first_std = _detect_language(candidates[0], hint=lang)
+    target_lang = first_lang
+    std_flag = first_std
+    compiler = "g++" if target_lang == "cpp" else "gcc"
+    ext = "cpp" if target_lang == "cpp" else "c"
+
+    h_lang, h_std = _detect_language(harness_code, hint="cpp")
+    h_compiler = "g++" if h_lang == "cpp" else "gcc"
+    h_ext = "cpp" if h_lang == "cpp" else "c"
+    link_compiler = "g++" if ("cpp" in (target_lang, h_lang)) else "gcc"
+
+    asan_ok = bool(status["asan_cpp_supported"] if target_lang == "cpp" else status["asan_c_supported"])
+    asan_flag = (
+        "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer "
+        if asan_ok
+        else ""
+    )
+    werror_flag = "-Werror " if strict_warnings else ""
+    taskset_prefix = f"taskset -c {int(pin_cpu_core)} " if status.get("taskset_supported") else ""
+
+    clean_harness = harness_code.replace("\r\n", "\n")
+    h_key = hashlib.sha256(f"{h_compiler}|{h_std}|{asan_flag}|{clean_harness}".encode("utf-8")).hexdigest()[:24]
+    h_cache_dir = f"/tmp/local_ai_hcache/{h_key}"
+    tag = uuid.uuid4().hex
+    verify_token_required = "VERIFY_OK" in clean_harness
+    do_bench = "MODE_BENCH" in clean_harness
+
+    cand_writes: list[str] = []
+    for idx, raw_code in enumerate(candidates):
+        _, clean_c = _extract_fenced_code(raw_code)
+        wrapped = _wrap_harness_candidate(clean_c.replace("\r\n", "\n"), target_lang)
+        cand_writes.append(
+            f"cat << 'EOF_CAND_{idx}_{tag}' > \"$D/cand_{idx}.{ext}\"\n{wrapped}\nEOF_CAND_{idx}_{tag}\n"
+        )
+
+    n_cand = len(candidates)
+    script = f"""set -u
+D=$(mktemp -d /tmp/local_ai_batch.XXXXXX)
+cleanup() {{ rm -rf "$D"; }}
+trap cleanup EXIT
+
+HCACHE="{h_cache_dir}"
+mkdir -p "$HCACHE"
+if [ ! -f "$HCACHE/harness_verify.o" ] || [ ! -f "$HCACHE/harness_bench.o" ]; then
+    cat << 'EOF_HARNESS_{tag}' > "$D/harness.{h_ext}"
+{clean_harness}
+EOF_HARNESS_{tag}
+fi
+
+set +e
+if [ ! -f "$HCACHE/harness_verify.o" ]; then
+    timeout {c_to}s {h_compiler} {h_std} -O1 -g -march=native {asan_flag}-DMODE_VERIFY -c "$D/harness.{h_ext}" -o "$HCACHE/harness_verify.o.tmp.$$" > "$D/hv.log" 2>&1
+    if [ $? -eq 0 ]; then
+        mv -f "$HCACHE/harness_verify.o.tmp.$$" "$HCACHE/harness_verify.o"
+    else
+        rm -f "$HCACHE/harness_verify.o.tmp.$$"
+        echo "__{tag}_HARNESS_FAIL__"
+        cat "$D/hv.log"
+        exit 0
+    fi
+fi
+if [ {1 if do_bench else 0} -eq 1 ] && [ ! -f "$HCACHE/harness_bench.o" ]; then
+    timeout {c_to}s {h_compiler} {h_std} -O3 -march=native -DMODE_BENCH -c "$D/harness.{h_ext}" -o "$HCACHE/harness_bench.o.tmp.$$" > "$D/hb.log" 2>&1
+    if [ $? -eq 0 ]; then
+        mv -f "$HCACHE/harness_bench.o.tmp.$$" "$HCACHE/harness_bench.o"
+    else
+        rm -f "$HCACHE/harness_bench.o.tmp.$$"
+    fi
+fi
+
+{''.join(cand_writes)}
+
+compile_one() {{
+    local i="$1"
+    timeout {c_to}s {compiler} {std_flag} -O1 -g -march=native -Wall -Wextra {werror_flag}{asan_flag}-c "$D/cand_${{i}}.{ext}" -o "$D/cv_${{i}}.o" > "$D/s1_${{i}}.log" 2>&1
+    local rc1=$?
+    if [ $rc1 -eq 0 ]; then
+        timeout {c_to}s {link_compiler} {asan_flag}"$D/cv_${{i}}.o" "$HCACHE/harness_verify.o" -lm -o "$D/verify_${{i}}" >> "$D/s1_${{i}}.log" 2>&1
+        rc1=$?
+    fi
+    echo "$rc1" > "$D/s1c_rc_${{i}}"
+
+    local rc2=1
+    if [ $rc1 -eq 0 ]; then
+        timeout {c_to}s {compiler} {std_flag} -O3 -march=native -fopt-info-vec-optimized -fopt-info-vec-missed -S -masm=intel "$D/cand_${{i}}.{ext}" -o "$D/cand_${{i}}.s" > "$D/s2v_${{i}}.log" 2>&1
+        rc2=$?
+        if [ $rc2 -eq 0 ] && [ {1 if do_bench else 0} -eq 1 ] && [ -f "$HCACHE/harness_bench.o" ]; then
+            timeout {c_to}s {compiler} {std_flag} -O3 -march=native -c "$D/cand_${{i}}.{ext}" -o "$D/cb_${{i}}.o" > "$D/s2l_${{i}}.log" 2>&1
+            rc2=$?
+            if [ $rc2 -eq 0 ]; then
+                timeout {c_to}s {link_compiler} -O3 -march=native "$D/cb_${{i}}.o" "$HCACHE/harness_bench.o" -lm -o "$D/bench_${{i}}" >> "$D/s2l_${{i}}.log" 2>&1
+                rc2=$?
+            fi
+        fi
+        local sz=0
+        if [ $rc2 -eq 0 ]; then
+            if [ ! -f "$D/cb_${{i}}.o" ]; then
+                timeout {c_to}s {compiler} {std_flag} -O3 -march=native -c "$D/cand_${{i}}.{ext}" -o "$D/cb_${{i}}.o" >/dev/null 2>&1 || true
+            fi
+            if [ -f "$D/cb_${{i}}.o" ] && command -v size >/dev/null 2>&1; then
+                sz=$(size "$D/cb_${{i}}.o" 2>/dev/null | awk 'NR==2{{print $1}}' || echo 0)
+            fi
+        fi
+        echo "$sz" > "$D/sz_${{i}}"
+    fi
+    echo "$rc2" > "$D/s2c_rc_${{i}}"
+}}
+
+for i in $(seq 0 {n_cand - 1}); do
+    while [ $(jobs -rp | wc -l) -ge 4 ]; do
+        sleep 0.03
+    done
+    compile_one "$i" &
+done
+wait
+
+for i in $(seq 0 {n_cand - 1}); do
+    echo "__{tag}_ITEM_${{i}}__"
+    S1C_RC=$(cat "$D/s1c_rc_${{i}}" 2>/dev/null || echo 1)
+    echo "__{tag}_S1C_RC__$S1C_RC"
+    echo "__{tag}_S1C_LOG__"
+    cat "$D/s1_${{i}}.log" 2>/dev/null || true
+    if [ "$S1C_RC" -eq 0 ]; then
+        UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \\
+        ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \\
+        timeout {r_to}s "$D/verify_${{i}}" > "$D/s1r_${{i}}.log" 2>&1
+        S1R_RC=$?
+        echo "__{tag}_S1R_RC__$S1R_RC"
+        echo "__{tag}_S1R_OUT__"
+        cat "$D/s1r_${{i}}.log" 2>/dev/null || true
+        if [ "$S1R_RC" -eq 0 ]; then
+            S2C_RC=$(cat "$D/s2c_rc_${{i}}" 2>/dev/null || echo 1)
+            echo "__{tag}_S2C_RC__$S2C_RC"
+            echo "__{tag}_S2_SIZE__$(cat "$D/sz_${{i}}" 2>/dev/null || echo 0)"
+            echo "__{tag}_S2_VEC__"
+            cat "$D/s2v_${{i}}.log" "$D/s2l_${{i}}.log" 2>/dev/null || true
+            echo "__{tag}_S2_ASM__"
+            cat "$D/cand_${{i}}.s" 2>/dev/null || true
+            echo "__{tag}_S2_BENCH__"
+            if [ "$S2C_RC" -eq 0 ] && [ -x "$D/bench_${{i}}" ]; then
+                export BATCH_BIN="$D/bench_${{i}}"
+                timeout {r_to}s {taskset_prefix}"$BATCH_BIN" >/dev/null 2>&1 || true
+                python3 - << 'EOF_BPY_{tag}'
+import os, subprocess, time
+pin = {repr(taskset_prefix.split())}
+cmd = pin + [os.environ["BATCH_BIN"]]
+for _ in range({repeats}):
+    t0 = time.perf_counter_ns()
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout={r_to})
+        dt_ns = time.perf_counter_ns() - t0
+        out = p.stdout.decode("utf-8", errors="replace").strip()
+        if p.returncode != 0:
+            print(f"ERR:{{p.returncode}}")
+        else:
+            internal_ns = None
+            for line in out.splitlines():
+                if line.startswith("BENCH_NS:"):
+                    try:
+                        internal_ns = float(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        pass
+            if internal_ns is None:
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                if lines:
+                    try:
+                        internal_ns = float(lines[-1])
+                    except ValueError:
+                        pass
+            print(f"INTERNAL:{{internal_ns:.4f}}" if (internal_ns is not None and internal_ns > 0) else f"WALL:{{float(dt_ns):.4f}}")
+    except subprocess.TimeoutExpired:
+        print("ERR:TIMEOUT")
+EOF_BPY_{tag}
+            fi
+        fi
+    fi
+    echo "__{tag}_ITEM_END_${{i}}__"
+done
+"""
+
+    budget_s = c_to * 3 + n_cand * r_to * (repeats + 2) + 25
+    t0 = time.perf_counter()
+    proc = _run_wsl_script(script, timeout_s=budget_s)
+    total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    output = proc.stdout.decode("utf-8", errors="replace")
+
+    if f"__{tag}_HARNESS_FAIL__" in output:
+        err_tail = output.split(f"__{tag}_HARNESS_FAIL__", 1)[1].strip()
+        fail_res = _build_failed_result(
+            target_lang, std_flag, status["toolchain"], True, False, False, 0,
+            _trim_lines(err_tail or "Harness compile failed"), False, "Harness compile failed",
+            "stage1_compile", total_ms,
+        )
+        return [dict(fail_res) for _ in candidates]
+
+    results: list[dict[str, Any]] = []
+    per_item_ms = round(total_ms / max(1, n_cand), 2)
+    for idx in range(n_cand):
+        block = _parse_section(output, f"__{tag}_ITEM_{idx}__", f"__{tag}_ITEM_END_{idx}__")
+        s1c_str = _parse_section(block, f"__{tag}_S1C_RC__", f"__{tag}_S1C_LOG__")
+        m_s1r = f"__{tag}_S1R_RC__"
+        s1c_log = _parse_section(block, f"__{tag}_S1C_LOG__", m_s1r) if m_s1r in block else block.split(f"__{tag}_S1C_LOG__", 1)[-1].strip()
+        warnings_count = sum(1 for ln in s1c_log.splitlines() if _WARNING_LINE_PATTERN.search(ln))
+        try:
+            s1c_rc = int(s1c_str.strip())
+        except ValueError:
+            s1c_rc = 1
+
+        if s1c_rc != 0:
+            reason = "Stage 1 compile timed out." if s1c_rc == 124 else "Stage 1 compile/warning gate failed."
+            results.append(
+                _build_failed_result(
+                    target_lang, std_flag, status["toolchain"], True, False, False, warnings_count,
+                    _trim_lines(s1c_log or reason), False, reason, "stage1_compile", per_item_ms,
+                )
+            )
+            continue
+
+        s1r_str = _parse_section(block, f"__{tag}_S1R_RC__", f"__{tag}_S1R_OUT__")
+        m_s2c = f"__{tag}_S2C_RC__"
+        s1r_out = _parse_section(block, f"__{tag}_S1R_OUT__", m_s2c) if m_s2c in block else block.split(f"__{tag}_S1R_OUT__", 1)[-1].strip()
+        try:
+            s1r_rc = int(s1r_str.strip())
+        except ValueError:
+            s1r_rc = 1
+        token_ok = (not verify_token_required) or ("VERIFY_OK" in s1r_out)
+        has_san = bool(_SANITIZER_ERR_PATTERN.search(s1r_out))
+
+        if s1r_rc != 0 or not token_ok or has_san:
+            reason = "Stage 1 ASan/UBSan or runtime verification failed." if token_ok else "Harness did not emit VERIFY_OK."
+            results.append(
+                _build_failed_result(
+                    target_lang, std_flag, status["toolchain"], True, True, True, warnings_count,
+                    _trim_lines(s1c_log), False, _trim_lines(s1r_out or reason, max_lines=10, max_chars=1200),
+                    "stage1_verify", per_item_ms,
+                )
+            )
+            continue
+
+        s2c_str = _parse_section(block, f"__{tag}_S2C_RC__", f"__{tag}_S2_SIZE__")
+        s2_size_str = _parse_section(block, f"__{tag}_S2_SIZE__", f"__{tag}_S2_VEC__")
+        s2_vec = _parse_section(block, f"__{tag}_S2_VEC__", f"__{tag}_S2_ASM__")
+        asm_text = _parse_section(block, f"__{tag}_S2_ASM__", f"__{tag}_S2_BENCH__")
+        bench_raw = block.split(f"__{tag}_S2_BENCH__", 1)[-1].strip() if f"__{tag}_S2_BENCH__" in block else ""
+
+        try:
+            s2c_rc = int(s2c_str.strip())
+        except ValueError:
+            s2c_rc = 1
+        if s2c_rc != 0:
+            results.append(
+                _build_failed_result(
+                    target_lang, std_flag, status["toolchain"], True, True, True, warnings_count,
+                    _trim_lines(s2_vec or s1c_log), True, "Stage 2 clean -O3 compilation failed.",
+                    "stage2_compile", per_item_ms,
+                )
+            )
+            continue
+
+        try:
+            text_bytes = int(s2_size_str.strip() or "0")
+        except ValueError:
+            text_bytes = 0
+        asm_metrics, packed_simd = _parse_intel_assembly(asm_text, text_bytes=text_bytes)
+        vec_opt_lines = [ln for ln in s2_vec.splitlines() if "optimized: loop vectorized" in ln.lower()]
+        samples_ns: list[float] = []
+        timing_source = "process_wall"
+        bench_errors: list[str] = []
+        for ln in bench_raw.splitlines():
+            s = ln.strip()
+            if s.startswith("INTERNAL:"):
+                samples_ns.append(float(s.split(":", 1)[1]))
+                timing_source = "internal_harness"
+            elif s.startswith("WALL:"):
+                samples_ns.append(float(s.split(":", 1)[1]))
+            elif s.startswith("ERR:"):
+                bench_errors.append(s)
+
+        bench_info: dict[str, Any] | None = None
+        if do_bench:
+            if samples_ns:
+                med_ns = statistics.median(samples_ns)
+                bench_info = {
+                    "repeats": len(samples_ns),
+                    "pinned_core": int(pin_cpu_core) if status.get("taskset_supported") else None,
+                    "timing_source": timing_source,
+                    "median_us": round(med_ns / 1e3, 3),
+                    "median_ms": round(med_ns / 1e6, 4),
+                    "iqr_pct": _compute_iqr_pct(samples_ns, med_ns),
+                    "samples_us": [round(x / 1e3, 3) for x in samples_ns],
+                    "errors": bench_errors,
+                }
+            else:
+                bench_info = {
+                    "repeats": 0,
+                    "median_us": None,
+                    "timing_source": "unavailable",
+                    "errors": bench_errors or ["No benchmark samples recorded."],
+                }
+
+        results.append(
+            {
+                "success": True,
+                "pipeline": "two_stage_wsl_gcc",
+                "language": target_lang,
+                "standard": std_flag.replace("-std=", ""),
+                "toolchain": status["toolchain"],
+                "has_main": True,
+                "compiled": True,
+                "executed": True,
+                "compiler_warnings": warnings_count,
+                "compiler_stderr": _trim_lines(s1c_log),
+                "sanitizer_passed": True,
+                "sanitizer_report": f"Stage 1 ASan/UBSan + verify passed ({s1r_out.strip()[:200]}).",
+                "assembly": asdict(asm_metrics),
+                "hardware_reward": _compute_hardware_reward(True, True, True, asm_metrics.simd_ratio, warnings_count),
+                "execution_time_ms": per_item_ms,
+                "stage1_safety": {"passed": True, "warnings": warnings_count, "executed": True, "sanitizer_passed": True},
+                "stage2_perf": {
+                    "vec_loops": len(vec_opt_lines),
+                    "packed_simd_insns": packed_simd,
+                    "asm_lines": asm_metrics.total_instructions,
+                    "stack_spills": asm_metrics.stack_spills,
+                    "text_bytes": asm_metrics.text_bytes,
+                    "assembly": asdict(asm_metrics),
+                    "benchmark": bench_info,
+                },
+                "comparison": None,
+            }
+        )
+
+    return results

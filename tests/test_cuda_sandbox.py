@@ -12,7 +12,7 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from local_ai_mcp import cuda_sandbox
+from local_ai_mcp import cuda_sandbox, gpu_optimizer
 
 SAMPLE_PTXAS = """
 ptxas info    : 0 bytes gmem
@@ -149,6 +149,9 @@ def test_cuda_verify_and_autotune_live_rtx4050() -> None:
     st = cuda_sandbox.get_cuda_sandbox_status()
     if not st.get("available"):
         pytest.skip(f"CUDA sandbox unavailable: {st.get('error')}")
+
+    msvc_env = gpu_optimizer.get_msvc_env()
+    assert msvc_env is not None and "PATH" in msvc_env and "INCLUDE" in msvc_env and "LIB" in msvc_env
 
     bad = cuda_sandbox.verify_cuda_kernel(
         code=CUDA_TEMPLATE,

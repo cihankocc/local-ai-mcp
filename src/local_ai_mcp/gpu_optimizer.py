@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -36,6 +37,8 @@ BUILTIN_OBJECTIVES = (
 _CUDA_DLL_CACHE: ctypes.CDLL | None = None
 _CUDA_LOAD_ATTEMPTED: bool = False
 _DLL_DIR_HANDLES: list[Any] = []
+_MSVC_ENV_LOCK = threading.Lock()
+_MSVC_ENV_CACHE: dict[str, str] | None = None
 
 
 def _find_nvcc() -> str | None:
@@ -89,6 +92,60 @@ def _find_vcvars64() -> str | None:
     return None
 
 
+def get_msvc_env(refresh: bool = False) -> dict[str, str] | None:
+    """Resolve and cache the Visual Studio x64 BuildTools environment once per process."""
+    global _MSVC_ENV_CACHE
+    if os.name != "nt":
+        return dict(os.environ)
+
+    with _MSVC_ENV_LOCK:
+        if _MSVC_ENV_CACHE is not None and not refresh:
+            return dict(_MSVC_ENV_CACHE)
+
+        vcvars = _find_vcvars64()
+        if not vcvars:
+            return None
+
+        try:
+            proc = subprocess.run(
+                f'call "{vcvars}" >nul && set',
+                shell=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20.0,
+                creationflags=runtimes._win_creationflags(),
+            )
+        except Exception:
+            return None
+
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+
+        env_map: dict[str, str] = {}
+        seen_upper: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if not key:
+                continue
+            upper_k = key.upper()
+            canon = "PATH" if upper_k == "PATH" else key
+            if upper_k in seen_upper and seen_upper[upper_k] != canon:
+                env_map.pop(seen_upper[upper_k], None)
+            seen_upper[upper_k] = canon
+            env_map[canon] = val
+
+        if "PATH" not in env_map:
+            return None
+        _MSVC_ENV_CACHE = env_map
+        return dict(_MSVC_ENV_CACHE)
+
+
 def detect_cuda_arch_code() -> str:
     """Detect numeric CUDA compute architecture code (e.g. '89' for RTX 4050 Ada)."""
     env_arch = os.environ.get("LOCAL_AI_CUDA_ARCH", "").strip().lower().replace("sm_", "")
@@ -105,7 +162,7 @@ def detect_cuda_arch_code() -> str:
 
 
 def build_cuda_kernel(force: bool = False) -> dict[str, Any]:
-    """Compile warp_selection.cu into data/warp_selection.dll using nvcc and MSVC BuildTools."""
+    """Compile warp_selection.cu into data/warp_selection.dll using nvcc and cached MSVC env."""
     if not CUDA_SRC_PATH.exists():
         return {"ok": False, "error": f"CUDA source not found: {CUDA_SRC_PATH}"}
 
@@ -126,23 +183,47 @@ def build_cuda_kernel(force: bool = False) -> dict[str, Any]:
 
     arch_code = detect_cuda_arch_code()
     CUDA_DLL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    nvcc_cmd = (
-        f'"{nvcc}" --shared -allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH '
-        f'-O3 -gencode=arch=compute_{arch_code},code=sm_{arch_code} -o "{CUDA_DLL_PATH}" "{CUDA_SRC_PATH}"'
-    )
-    full_cmd = f'call "{vcvars}" >nul && {nvcc_cmd}' if vcvars else nvcc_cmd
-
-    proc = subprocess.run(
-        full_cmd,
-        shell=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-        timeout=90.0,
-        creationflags=runtimes._win_creationflags(),
-    )
+    msvc_env = get_msvc_env()
+    if msvc_env is not None:
+        nvcc_argv = [
+            nvcc,
+            "--shared",
+            "-allow-unsupported-compiler",
+            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+            "-O3",
+            f"-gencode=arch=compute_{arch_code},code=sm_{arch_code}",
+            "-o",
+            str(CUDA_DLL_PATH),
+            str(CUDA_SRC_PATH),
+        ]
+        proc = subprocess.run(
+            nvcc_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            env=msvc_env,
+            timeout=90.0,
+            creationflags=runtimes._win_creationflags(),
+        )
+    else:
+        nvcc_cmd = (
+            f'"{nvcc}" --shared -allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH '
+            f'-O3 -gencode=arch=compute_{arch_code},code=sm_{arch_code} -o "{CUDA_DLL_PATH}" "{CUDA_SRC_PATH}"'
+        )
+        full_cmd = f'call "{vcvars}" >nul && {nvcc_cmd}' if vcvars else nvcc_cmd
+        proc = subprocess.run(
+            full_cmd,
+            shell=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90.0,
+            creationflags=runtimes._win_creationflags(),
+        )
     ok = proc.returncode == 0 and CUDA_DLL_PATH.exists()
     return {
         "ok": ok,

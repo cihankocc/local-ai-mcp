@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,36 @@ from .config import DEFAULT_CHAT_MODEL, DEFAULT_EMBED_MODEL, DEFAULT_NUM_CTX, LM
 
 _EMBED_MODEL_CACHE: dict[str, tuple[float, str]] = {}
 _EMBED_CACHE_TTL_S = 30.0
+_EMBED_LOCK = threading.Lock()
+_EMBED_HTTP_CLIENT: httpx.Client | None = None
+_EMBED_VEC_CACHE: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+_EMBED_VEC_CACHE_MAX = 512
+
+
+def _get_embed_client(reset: bool = False) -> httpx.Client:
+    """Return a persistent keep-alive HTTP client for low-latency localhost embeddings."""
+    global _EMBED_HTTP_CLIENT
+    with _EMBED_LOCK:
+        if reset and _EMBED_HTTP_CLIENT is not None:
+            try:
+                _EMBED_HTTP_CLIENT.close()
+            except Exception:
+                pass
+            _EMBED_HTTP_CLIENT = None
+        if _EMBED_HTTP_CLIENT is None or _EMBED_HTTP_CLIENT.is_closed:
+            _EMBED_HTTP_CLIENT = httpx.Client(
+                trust_env=False,
+                timeout=60.0,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+        return _EMBED_HTTP_CLIENT
+
+
+def clear_embed_cache() -> None:
+    """Clear in-memory embedding query cache (useful in isolated tests)."""
+    with _EMBED_LOCK:
+        _EMBED_VEC_CACHE.clear()
+        _EMBED_MODEL_CACHE.clear()
 
 
 def _http_client(timeout_s: float) -> httpx.Client:
@@ -244,12 +276,14 @@ def ensure_embed_model_loaded(model: str = DEFAULT_EMBED_MODEL) -> dict[str, Any
 
 def _resolve_cached_embed_model(model: str) -> str:
     now = time.monotonic()
-    cached = _EMBED_MODEL_CACHE.get(model)
-    if cached is not None and (now - cached[0]) < _EMBED_CACHE_TTL_S:
-        return cached[1]
+    with _EMBED_LOCK:
+        cached = _EMBED_MODEL_CACHE.get(model)
+        if cached is not None and (now - cached[0]) < _EMBED_CACHE_TTL_S:
+            return cached[1]
     loaded = ensure_embed_model_loaded(model)
     resolved = str(loaded["model"])
-    _EMBED_MODEL_CACHE[model] = (now, resolved)
+    with _EMBED_LOCK:
+        _EMBED_MODEL_CACHE[model] = (time.monotonic(), resolved)
     return resolved
 
 
@@ -258,43 +292,77 @@ def embed_texts(
     model: str = DEFAULT_EMBED_MODEL,
     batch_size: int = 16,
 ) -> list[list[float]]:
-    """Compute embeddings via LM Studio's OpenAI-compatible `/v1/embeddings` endpoint."""
+    """Compute embeddings via keep-alive LM Studio HTTP client with short-string LRU vector cache."""
     if not texts:
         return []
 
     resolved_model = _resolve_cached_embed_model(model)
     sanitized = [(t[:6000] if t and t.strip() else " ") for t in texts]
-    vectors: list[list[float]] = []
+    vectors: list[list[float] | None] = [None] * len(sanitized)
+    miss_indices: list[int] = []
+    miss_texts: list[str] = []
 
-    with _http_client(60.0) as client:
-        for i in range(0, len(sanitized), max(1, batch_size)):
-            batch = sanitized[i : i + max(1, batch_size)]
-            try:
-                resp = client.post(
-                    f"{LM_STUDIO_URL}/v1/embeddings",
-                    json={"model": resolved_model, "input": batch},
-                )
-                resp.raise_for_status()
-            except Exception:
+    with _EMBED_LOCK:
+        for idx, s_txt in enumerate(sanitized):
+            if len(s_txt) <= 1000:
+                key = (resolved_model, s_txt)
+                hit = _EMBED_VEC_CACHE.get(key)
+                if hit is not None:
+                    _EMBED_VEC_CACHE.move_to_end(key)
+                    vectors[idx] = list(hit)
+                    continue
+            miss_indices.append(idx)
+            miss_texts.append(s_txt)
+
+    if not miss_texts:
+        return [v for v in vectors if v is not None]
+
+    fetched_vecs: list[list[float]] = []
+    client = _get_embed_client()
+    step = max(1, batch_size)
+    for i in range(0, len(miss_texts), step):
+        batch = miss_texts[i : i + step]
+        try:
+            resp = client.post(
+                f"{LM_STUDIO_URL}/v1/embeddings",
+                json={"model": resolved_model, "input": batch},
+            )
+            resp.raise_for_status()
+        except Exception:
+            with _EMBED_LOCK:
                 _EMBED_MODEL_CACHE.pop(model, None)
-                loaded = ensure_embed_model_loaded(model)
-                resolved_model = str(loaded["model"])
+            loaded = ensure_embed_model_loaded(model)
+            resolved_model = str(loaded["model"])
+            with _EMBED_LOCK:
                 _EMBED_MODEL_CACHE[model] = (time.monotonic(), resolved_model)
-                resp = client.post(
-                    f"{LM_STUDIO_URL}/v1/embeddings",
-                    json={"model": resolved_model, "input": batch},
-                )
-                resp.raise_for_status()
-            data = resp.json().get("data", [])
-            data.sort(key=lambda item: item.get("index", 0))
-            for item in data:
-                vectors.append([float(x) for x in item["embedding"]])
+            client = _get_embed_client(reset=True)
+            resp = client.post(
+                f"{LM_STUDIO_URL}/v1/embeddings",
+                json={"model": resolved_model, "input": batch},
+            )
+            resp.raise_for_status()
 
-    if len(vectors) != len(texts):
+        data = resp.json().get("data", [])
+        data.sort(key=lambda item: item.get("index", 0))
+        for item in data:
+            fetched_vecs.append([float(x) for x in item["embedding"]])
+
+    if len(fetched_vecs) != len(miss_texts):
         raise RuntimeError(
-            f"Embedding count mismatch: requested {len(texts)}, received {len(vectors)}."
+            f"Embedding count mismatch: requested {len(miss_texts)}, received {len(fetched_vecs)}."
         )
-    return vectors
+
+    with _EMBED_LOCK:
+        for orig_idx, s_txt, vec in zip(miss_indices, miss_texts, fetched_vecs):
+            vectors[orig_idx] = vec
+            if len(s_txt) <= 1000:
+                key = (resolved_model, s_txt)
+                _EMBED_VEC_CACHE[key] = list(vec)
+                _EMBED_VEC_CACHE.move_to_end(key)
+                while len(_EMBED_VEC_CACHE) > _EMBED_VEC_CACHE_MAX:
+                    _EMBED_VEC_CACHE.popitem(last=False)
+
+    return [v if v is not None else [] for v in vectors]
 
 
 def check_ollama() -> dict[str, Any]:

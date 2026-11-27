@@ -332,3 +332,26 @@ def test_graph_incremental_sha_disambiguation_and_subgraph(tmp_path: Path) -> No
     assert sub["ok"] is True
     assert len(sub["nodes"]) >= 2
     assert len(sub["edges"]) >= 1
+
+
+def test_import_aware_cross_file_disambiguation(tmp_path: Path) -> None:
+    repo = tmp_path / "imp_repo"
+    repo.mkdir()
+    (repo / "mod_a.py").write_text("def update():\n    return 1\n", encoding="utf-8")
+    (repo / "mod_b.py").write_text("def update():\n    return 2\n", encoding="utf-8")
+    (repo / "caller.py").write_text(
+        "from mod_b import update\n\n"
+        "def run_caller():\n"
+        "    return update()\n",
+        encoding="utf-8",
+    )
+
+    graph = CodeGraphIndex(db_path=tmp_path / "imp.sqlite", embed_fn=_symbol_embed)
+    idx = graph.index_project(str(repo), project="imp")
+    assert idx["ok"] is True
+
+    blast_b = graph.blast_radius("mod_b.update", project="imp", direction="callers")
+    assert any(c["name"] == "run_caller" for c in blast_b["impacted"])
+
+    blast_a = graph.blast_radius("mod_a.update", project="imp", direction="callers")
+    assert not any(c["name"] == "run_caller" for c in blast_a["impacted"])

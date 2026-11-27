@@ -151,19 +151,8 @@ def autotune_cpp_kernel(
     evaluated: dict[tuple[int, ...], dict[str, Any]] = {}
     trials: list[dict[str, Any]] = []
 
-    def evaluate_tuple(idx_tup: tuple[int, ...], phase: str) -> dict[str, Any]:
+    def _record_result(idx_tup: tuple[int, ...], phase: str, res: dict[str, Any]) -> dict[str, Any]:
         params = {keys[d]: choices[keys[d]][idx_tup[d]] for d in range(dim)}
-        cand_src = _inject_defines(code, params)
-        res = cpp_sandbox.verify_two_stage(
-            code=cand_src,
-            lang=lang,
-            execute_if_main=True,
-            strict_warnings=strict_warnings,
-            benchmark=True,
-            bench_repeats=repeats,
-            pin_cpu_core=pin_cpu_core,
-            harness_code=harness_code,
-        )
         s1 = res.get("stage1_safety") or {}
         s2 = res.get("stage2_perf") or {}
         bench = s2.get("benchmark") or {}
@@ -189,11 +178,23 @@ def autotune_cpp_kernel(
         trials.append(trial)
         return trial
 
-    # 1. Baseline tuple (0, 0, ...)
-    baseline_tup = (0,) * dim
-    baseline_trial = evaluate_tuple(baseline_tup, "baseline")
+    def evaluate_tuple(idx_tup: tuple[int, ...], phase: str) -> dict[str, Any]:
+        params = {keys[d]: choices[keys[d]][idx_tup[d]] for d in range(dim)}
+        cand_src = _inject_defines(code, params)
+        res = cpp_sandbox.verify_two_stage(
+            code=cand_src,
+            lang=lang,
+            execute_if_main=True,
+            strict_warnings=strict_warnings,
+            benchmark=True,
+            bench_repeats=repeats,
+            pin_cpu_core=pin_cpu_core,
+            harness_code=harness_code,
+        )
+        return _record_result(idx_tup, phase, res)
 
-    # 2. Phase A: Stratified exploration (corners, midpoints, single-knob variations)
+    # 1. Phase A: Batch-parallel compile + serial pinned benchmark for baseline & exploration corners
+    baseline_tup = (0,) * dim
     target_total = min(budget, len(all_tuples))
     k_explore = min(target_total, max(3, min(dim + 2, max(3, target_total // 2))))
     seed_candidates: list[tuple[int, ...]] = [
@@ -210,14 +211,42 @@ def autotune_cpp_kernel(
                 probe_mid[d] = upper_bounds[d] // 2
                 seed_candidates.append(tuple(probe_mid))
 
-    for cand in seed_candidates:
-        if len(trials) >= k_explore or not unvisited:
-            break
-        if cand in unvisited:
-            evaluate_tuple(cand, "explore")
+    explore_queue: list[tuple[tuple[int, ...], str]] = [(baseline_tup, "baseline")]
+    queued_set: set[tuple[int, ...]] = {baseline_tup}
+    remaining_pool = [t for t in unvisited if t != baseline_tup]
 
-    while len(trials) < k_explore and unvisited:
-        evaluate_tuple(rng.choice(unvisited), "explore")
+    for cand in seed_candidates:
+        if len(explore_queue) >= k_explore:
+            break
+        if cand not in queued_set and cand in all_tuples:
+            explore_queue.append((cand, "explore"))
+            queued_set.add(cand)
+            if cand in remaining_pool:
+                remaining_pool.remove(cand)
+
+    while len(explore_queue) < k_explore and remaining_pool:
+        pick = rng.choice(remaining_pool)
+        remaining_pool.remove(pick)
+        explore_queue.append((pick, "explore"))
+        queued_set.add(pick)
+
+    batch_sources = [
+        _inject_defines(code, {keys[d]: choices[keys[d]][tup[d]] for d in range(dim)})
+        for tup, _ in explore_queue
+    ]
+    batch_results = cpp_sandbox.evaluate_cpp_batch_two_stage(
+        candidates=batch_sources,
+        lang=lang,
+        harness_code=harness_code,
+        strict_warnings=strict_warnings,
+        bench_repeats=repeats,
+        pin_cpu_core=pin_cpu_core,
+    )
+    baseline_trial: dict[str, Any] = {"params": {}, "passed": False, "median_us": None}
+    for (tup, phase), res in zip(explore_queue, batch_results):
+        tr = _record_result(tup, phase, res)
+        if tup == baseline_tup:
+            baseline_trial = tr
 
     # 3. Phase B: Closed-loop RTX 4050 CUDA WOA surrogate exploitation
     surrogate_backend = "none"

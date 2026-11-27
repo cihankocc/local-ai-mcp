@@ -160,6 +160,8 @@ def test_standalone_c_two_stage_pass() -> None:
     assert res["stage1_safety"]["passed"] is True
     assert res["stage2_perf"] is not None
     assert res["stage2_perf"]["asm_lines"] == res["assembly"]["total_instructions"]
+    assert res["stage2_perf"]["text_bytes"] > 0
+    assert "stack_spills" in res["stage2_perf"]
 
 
 def test_stage1_asan_blocks_stage2() -> None:

@@ -21,12 +21,17 @@ def test_gpu_status_live() -> None:
 
 
 def test_lmstudio_embeddings_live() -> None:
+    runtimes.clear_embed_cache()
     vecs = runtimes.embed_texts(
         ["search_query: TCP socket polling", "search_document: non-blocking POSIX poll"]
     )
     assert len(vecs) == 2
     assert len(vecs[0]) > 128
     assert len(vecs[0]) == len(vecs[1])
+
+    # Second call with identical query must hit the in-memory LRU vector cache cleanly
+    vecs_cached = runtimes.embed_texts(["search_query: TCP socket polling"])
+    assert vecs_cached[0] == vecs[0]
 
 
 def test_ollama_chat_and_unload_live() -> None:
