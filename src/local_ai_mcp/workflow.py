@@ -14,7 +14,6 @@ from .code_graph import (
     PY_EXTS,
     CodeGraphIndex,
     _extract_python_symbols,
-    _extract_regex_symbols,
 )
 from .memory import EpisodicMemory
 from .rag import LocalRAGIndex
@@ -238,8 +237,7 @@ def _extract_symbols_for_text(text: str, rel_path: str, abs_path: str) -> list[d
     ts_res = ts_ast.extract_tree_sitter_symbols(text, rel_path, abs_path, ext)
     if ts_res is not None:
         return ts_res[0]
-    syms, _ = _extract_regex_symbols(text, rel_path, abs_path, ext)
-    return syms
+    return []
 
 
 def _run_git_diff(repo_root: Path, base_ref: str, staged: bool) -> tuple[bool, str, str]:

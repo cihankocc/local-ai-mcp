@@ -705,7 +705,7 @@ def autotune_cuda_kernel(
     project: str = "",
     memory: EpisodicMemory | None = None,
 ) -> dict[str, Any]:
-    """Closed-loop RTX 4050 CUDA `#define` kernel autotuner using PTXAS + CUDA Events + Warp WOA surrogate."""
+    """Closed-loop RTX 4050 CUDA `#define` kernel autotuner using PTXAS + CUDA Events + exact IDW+UCB surrogate."""
     t0 = time.perf_counter()
     status = get_cuda_sandbox_status()
     if not status.get("available"):
@@ -882,7 +882,7 @@ def autotune_cuda_kernel(
                 compile_timeout_s=45,
                 run_timeout_s=15,
             )
-            _record_trial(next_tup, "cuda_surrogate", res)
+            _record_trial(next_tup, "surrogate", res)
         else:
             pick = rng.choice(unvisited)
             params = {keys[d]: choices[keys[d]][pick[d]] for d in range(dim)}

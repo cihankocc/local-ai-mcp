@@ -6,15 +6,15 @@ Antigravity ajanını doğrudan yereldeki **NVIDIA GPU (6 GB VRAM)** donanımın
 
 1. **Hibrit C++20/AVX2/OpenMP (`native_core.dll`) + SQLite WAL + FTS5 BM25 RAG**
    - Kod dosyalarını **Python `ast` / Tree-sitter sembol sınırlarından** böler, değişen sembollerin başlık bilgisini embedding kartına ekler, `.ino` dahil 12+ dili destekler.
-   - SQLite **WAL modu**, dosya bazlı `sha256`, bellek-içi vektör matrisi + LRU sorgu önbelleği ve **C++20 AVX2/OpenMP Top-K (`native_cosine_topk_f32` / `int8`)** çekirdeğiyle aramaları milisaniyelere indirir; LM Studio çevrimdışıyken otomatik BM25'e düşer.
+   - SQLite **WAL modu**, dosya bazlı `sha256`, bellek-içi vektör matrisi + LRU sorgu önbelleği ve **C++20 AVX2/OpenMP Top-K (`native_cosine_topk_f32`)** çekirdeğiyle aramaları milisaniyelere indirir; LM Studio çevrimdışıyken otomatik BM25'e düşer.
 2. **Gerçek Çok Dilli Tree-sitter AST + Native C++20 CSR Dijkstra Çağrı Grafı (`data/brain.sqlite`)**
    - Python (`ast`) ve **C, C++/CUDA/Arduino (`.ino`), Kotlin, JS/TS/TSX, Java, C#, Rust, Go, Dart** (`Tree-sitter`) dosyalarını `sha256` önbelleği + ithalat (`import`/`#include`) bağlamıyla artımlı analiz eder.
    - **C++20 CSR binary-heap Dijkstra (`native_dijkstra_blast_radius` / `native_dijkstra_shortest_path`)** ile etki alanı ve en kısa çağrı yolu analizini milisaniyenin altında çalıştırır.
-3. **RTX 4050 CUDA Kernel Verifier & Saf CUDA C++ Autotuner (`cuda_verify_kernel`, `cuda_autotune`)**
+3. **RTX 4050 CUDA Kernel Verifier & Exact IDW+UCB Autotuner (`cuda_verify_kernel`, `cuda_autotune`)**
    - Önbellekli MSVC x64 ortamıyla `nvcc --ptxas-options=-v` derler; **register sayısı**, **stack/local spill**, **shared memory**, **teorik SM doluluğu (%)** ve `cudaEventElapsedTime` süresini ölçer.
-   - **PyTorch bağımlılığı olmadan saf CUDA C++ (`launch_surrogate_woa_suggest`)** üzerinde IDW+UCB + warp-seçimli WOA (`warp_selection.cu`) ile paralel keşif + seri zamanlama yapar.
-4. **Kapalı Döngü CUDA Surrogate + 2 Aşamalı WSL GCC 15.2 C/C++ Autotuner (`cpp_autotune`)**
-   - WSL GCC 15.2 **1. Aşama Güvenlik Kapısı** (`-O1 -Wall -Wextra -fsanitize=address,undefined`) ve **2. Aşama Temiz `-O3 -march=native`** (`taskset` + SIMD ASM sayımı) ölçümlerini GPU üzerinde **CUDA warp-seçimli WOA (`warp_selection.cu`)** surrogate ile birleştirir.
+   - **PyTorch bağımlılığı olmadan kesin NumPy IDW+UCB surrogate** ile paralel keşif + izole RTX 4050 zamanlaması yapar.
+4. **2 Aşamalı WSL GCC 15.2 C/C++ Autotuner (`cpp_autotune`)**
+   - WSL GCC 15.2 **1. Aşama Güvenlik Kapısı** (`-O1 -Wall -Wextra -fsanitize=address,undefined`) ve **2. Aşama Temiz `-O3 -march=native`** (`taskset` + SIMD ASM + `.text` byte) ölçümlerini **kesin IDW+UCB surrogate** ile birleştirir; ASan'da patlayan kombinasyonları ağır cezalandırıp eler.
 5. **Antigravity İnteraktif MCP App Kontrol Paneli (`local_ai_dashboard`)**
    - `ui://local-ai/dashboard.html` üzerinden yan panel (`aux_pane`) ve sol menüde (`global`) canlı açılır: GPU VRAM barı & Ollama boşaltma, interaktif **SVG AST Çağrı Grafı** (tıkla -> Antigravity yan panelde dosyayı aç / prompt'a bağla), **Hibrit RAG + Q-Memory (+Q/-Q)** konsolu ve **C++/CUDA Lab** sonuç grafikleri.
 6. **Yerel LLM Çıkarımı (`Ollama` + `qwen2.5-coder:7b`) & Q-Learning Episodik Hafıza**
@@ -38,7 +38,7 @@ Antigravity ajanını doğrudan yereldeki **NVIDIA GPU (6 GB VRAM)** donanımın
 | `cuda_verify_kernel` | CUDA `.cu` çekirdeğini `nvcc --ptxas-options=-v` ile derler; register/spill/occupancy ve `cudaEvent` medyan süresini ölçer |
 | `cuda_autotune` | CUDA `#define` makro uzayını (`BLOCK_SIZE`, `TILE` vb.) `ptxas` + doğruluk kapısı + CUDA WOA surrogate ile optimize eder |
 | `neurograph_verify_cpp` | C/C++ kodunu 2 aşamalı WSL GCC 15.2 (ASan/UBSan + temiz `-O3` ASM/benchmark + ön-derlemeli harness) hattından geçirir |
-| `cpp_autotune` | `#define` parametre uzayını ASan/UBSan güvenlik kapısı + gerçek `-O3` süre + RTX 4050 CUDA surrogate ile otomatik optimize eder |
+| `cpp_autotune` | `#define` parametre uzayını ASan/UBSan güvenlik kapısı + gerçek `-O3` süre + kesin IDW+UCB surrogate ile otomatik optimize eder |
 | `neurograph_route` | Sistem/C/C++ sorgusunu NeuroGraph-DQ 3 adımlı kavram grafı ve Dijkstra ile yönlendirir |
 | `neurograph_distill` | Doğrulanmış çözümü NeuroGraph-DQ bilgi grafına damıtır |
 | `neurograph_consolidate` | Dijkstra-Q uyku pekiştirmesini (`dry_run` destekli) çalıştırır |

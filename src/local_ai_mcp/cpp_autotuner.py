@@ -1,4 +1,4 @@
-"""Closed-loop hardware-in-the-loop C/C++ kernel autotuner combining CUDA warp surrogate + WSL GCC."""
+"""Closed-loop hardware-in-the-loop C/C++ kernel autotuner combining exact IDW+UCB surrogate + WSL GCC."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ import re
 import time
 from typing import Any
 
-from . import cpp_sandbox, gpu_optimizer
+import numpy as np
+
+from . import cpp_sandbox
 from .memory import EpisodicMemory
 
 _MACRO_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -27,24 +29,11 @@ def _surrogate_suggest_next(
     unvisited: list[tuple[int, ...]],
     seed: int,
 ) -> tuple[tuple[int, ...], str]:
-    """Run RTX 4050 pure-CUDA C++ WOA over an IDW+UCB surrogate (zero PyTorch), with NumPy fallback."""
-    cuda_pick = gpu_optimizer.surrogate_woa_suggest_cuda(
-        dim=dim,
-        upper_bounds=upper_bounds,
-        observed_x=observed_x,
-        observed_y=observed_y,
-        unvisited=unvisited,
-        seed=seed,
-        iterations=30,
-    )
-    if cuda_pick is not None:
-        return cuda_pick
-
-    import numpy as np
-
+    """Compute exact global argmin of IDW+UCB surrogate over all unvisited grid points in pure NumPy."""
+    del dim, upper_bounds, seed  # grid points are directly enumerated in `unvisited`
     x_obs = np.asarray(observed_x, dtype=np.float32)
     y_obs = np.asarray(observed_y, dtype=np.float32)
-    y_span = float(np.std(y_obs)) if len(observed_y) > 1 else max(1.0, float(observed_y[0]) * 0.1)
+    y_span = float(np.std(y_obs)) if len(observed_y) > 1 else max(1.0, abs(float(y_obs[0])) * 0.1)
     ucb_beta = max(0.05, 0.15 * y_span)
     cand_arr = np.asarray(unvisited, dtype=np.float32)
     diff = cand_arr[:, None, :] - x_obs[None, :, :]
@@ -54,7 +43,7 @@ def _surrogate_suggest_next(
     min_dist = np.sqrt(np.min(dist2, axis=-1) + 1e-6)
     scores = pred - ucb_beta * min_dist
     best_idx = int(np.argmin(scores))
-    return unvisited[best_idx], "numpy_fallback"
+    return unvisited[best_idx], "numpy_idw_ucb"
 
 
 def autotune_cpp_kernel(
@@ -216,7 +205,7 @@ def autotune_cpp_kernel(
         if tup == baseline_tup:
             baseline_trial = tr
 
-    # 3. Phase B: Closed-loop RTX 4050 CUDA WOA surrogate exploitation
+    # 3. Phase B: Closed-loop exact IDW+UCB surrogate exploitation
     surrogate_backend = "none"
     while len(trials) < target_total and unvisited:
         passing_vals = [float(t["median_us"]) for t in trials if t["passed"] and t["median_us"] is not None]
@@ -235,7 +224,7 @@ def autotune_cpp_kernel(
                 unvisited=unvisited,
                 seed=int(seed) + len(trials) * 17,
             )
-            evaluate_tuple(next_tup, "cuda_surrogate")
+            evaluate_tuple(next_tup, "surrogate")
         else:
             evaluate_tuple(rng.choice(unvisited), "explore")
 

@@ -108,7 +108,7 @@ def test_cpp_autotuner_asan_gate_and_cuda_surrogate() -> None:
     assert res["passed_count"] >= 2
     assert res["best_params"]["SAFE_MODE"] == 1
     assert res["best_median_us"] > 0
-    assert res["surrogate_backend"] == "cuda_warp_dll"
+    assert res["surrogate_backend"] == "numpy_idw_ucb"
     assert len(res["leaderboard"]) >= 2
     failed = [t for t in res["trials"] if not t["passed"]]
     assert failed

@@ -479,7 +479,7 @@ def cpp_autotune(
     record_to_memory: bool = False,
     project: str = "",
 ) -> dict[str, Any]:
-    """Closed-loop RTX 4050 CUDA surrogate + ASan/UBSan two-stage C/C++ `#define` autotuner."""
+    """Closed-loop exact IDW+UCB surrogate + ASan/UBSan two-stage C/C++ `#define` autotuner."""
     res = cpp_autotuner.autotune_cpp_kernel(
         code=code,
         harness_code=harness_code,
@@ -560,7 +560,7 @@ def cuda_autotune(
     record_to_memory: bool = False,
     project: str = "",
 ) -> dict[str, Any]:
-    """Closed-loop RTX 4050 CUDA `#define` kernel autotuner (ptxas registers/occupancy + CUDA Event timing + Warp WOA surrogate)."""
+    """Closed-loop RTX 4050 CUDA `#define` kernel autotuner (ptxas registers/occupancy + CUDA Event timing + exact IDW+UCB surrogate)."""
     res = cuda_sandbox.autotune_cuda_kernel(
         code=code,
         harness_code=harness_code,

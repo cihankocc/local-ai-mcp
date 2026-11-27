@@ -40,16 +40,6 @@ def test_native_core_build_and_cosine_topk_exactness() -> None:
         np.testing.assert_array_equal(idx_c, ref_idx)
         np.testing.assert_allclose(sc_c, ref_scores[ref_idx], atol=1e-4)
 
-        quant = native_core.quantize_int8(mat)
-        assert quant is not None
-        mq, scales = quant
-        res_i8 = native_core.cosine_topk_i8(mq, scales, q, k)
-        assert res_i8 is not None
-        idx_i8, _ = res_i8
-        assert idx_i8[0] == ref_idx[0]
-        overlap = len(set(idx_i8.tolist()) & set(ref_idx.tolist()))
-        assert overlap >= max(4, k - 1)
-
 
 def test_native_csr_dijkstra_equivalence() -> None:
     # Weighted 6-node graph with cycle and multi-path weights
@@ -97,21 +87,38 @@ def test_native_csr_dijkstra_equivalence() -> None:
     assert unreach is not None and len(unreach[0]) == 0
 
 
-def test_pure_cuda_surrogate_runs_without_pytorch() -> None:
+def test_surrogate_is_exact_argmin_without_pytorch() -> None:
     code = """
 import sys
 from pathlib import Path
+import numpy as np
 sys.path.insert(0, r'%s')
 from local_ai_mcp import cpp_autotuner
+obs_x = [[0.0, 0.0], [2.0, 2.0], [1.0, 0.0]]
+obs_y = [120.0, 45.0, 80.0]
+unv = [(0, 1), (1, 1), (2, 1), (0, 2), (1, 2)]
 cand, backend = cpp_autotuner._surrogate_suggest_next(
     dim=2,
     upper_bounds=[2, 2],
-    observed_x=[[0.0, 0.0], [2.0, 2.0], [1.0, 0.0]],
-    observed_y=[120.0, 45.0, 80.0],
-    unvisited=[(0, 1), (1, 1), (2, 1), (0, 2), (1, 2)],
+    observed_x=obs_x,
+    observed_y=obs_y,
+    unvisited=unv,
     seed=42,
 )
 assert "torch" not in sys.modules, "PyTorch should not be imported by surrogate!"
+assert backend == "numpy_idw_ucb", backend
+xo = np.asarray(obs_x, dtype=np.float32)
+yo = np.asarray(obs_y, dtype=np.float32)
+beta = max(0.05, 0.15 * float(np.std(yo)))
+best = min(
+    unv,
+    key=lambda t: float(
+        np.sum((1.0 / (np.sum((xo - t) ** 2, axis=1) + 1e-3)) * yo)
+        / np.sum(1.0 / (np.sum((xo - t) ** 2, axis=1) + 1e-3))
+        - beta * np.sqrt(np.min(np.sum((xo - t) ** 2, axis=1)) + 1e-6)
+    ),
+)
+assert cand == best, (cand, best)
 print(cand, backend)
 """ % str(SRC_DIR)
     proc = subprocess.run(
@@ -122,4 +129,4 @@ print(cand, backend)
         timeout=30.0,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
-    assert "cuda_warp_dll" in proc.stdout
+    assert "numpy_idw_ucb" in proc.stdout

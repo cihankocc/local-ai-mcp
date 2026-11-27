@@ -115,7 +115,6 @@ def build_native_core(force: bool = False) -> dict[str, Any]:
 def _configure_signatures(lib: ctypes.CDLL) -> None:
     c_int_p = ctypes.POINTER(ctypes.c_int)
     c_float_p = ctypes.POINTER(ctypes.c_float)
-    c_i8_p = ctypes.POINTER(ctypes.c_int8)
 
     lib.native_info.argtypes = [c_int_p, c_int_p]
     lib.native_info.restype = None
@@ -130,27 +129,6 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_float_p,
     ]
     lib.native_cosine_topk_f32.restype = ctypes.c_int
-
-    lib.native_quantize_int8.argtypes = [
-        c_float_p,
-        ctypes.c_int,
-        ctypes.c_int,
-        c_i8_p,
-        c_float_p,
-    ]
-    lib.native_quantize_int8.restype = None
-
-    lib.native_cosine_topk_i8.argtypes = [
-        c_i8_p,
-        c_float_p,
-        c_float_p,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        c_int_p,
-        c_float_p,
-    ]
-    lib.native_cosine_topk_i8.restype = ctypes.c_int
 
     lib.native_dijkstra_blast_radius.argtypes = [
         ctypes.c_int,
@@ -249,66 +227,6 @@ def cosine_topk_f32(
     written = int(
         lib.native_cosine_topk_f32(
             mat_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            q_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            n,
-            dim,
-            k_eff,
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
-            out_scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        )
-    )
-    return out_idx[:written], out_scores[:written]
-
-
-def quantize_int8(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """Quantize float32 row vectors to symmetric per-row int8 (4x memory compression)."""
-    lib = load_native_core()
-    if lib is None or matrix.ndim != 2:
-        return None
-    n, dim = int(matrix.shape[0]), int(matrix.shape[1])
-    if n <= 0 or dim <= 0:
-        return np.empty((0, dim), dtype=np.int8), np.empty((0,), dtype=np.float32)
-
-    mat_c = np.ascontiguousarray(matrix, dtype=np.float32)
-    out_q = np.empty((n, dim), dtype=np.int8)
-    out_scales = np.empty((n,), dtype=np.float32)
-    lib.native_quantize_int8(
-        mat_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        n,
-        dim,
-        out_q.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-        out_scales.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-    )
-    return out_q, out_scales
-
-
-def cosine_topk_i8(
-    matrix_q: np.ndarray,
-    scales: np.ndarray,
-    query: np.ndarray,
-    top_k: int,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Compute Top-K cosine similarity against int8-quantized row vectors via AVX2."""
-    lib = load_native_core()
-    if lib is None or matrix_q.ndim != 2:
-        return None
-    n, dim = int(matrix_q.shape[0]), int(matrix_q.shape[1])
-    if n <= 0 or dim <= 0 or top_k <= 0:
-        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-
-    mq_c = np.ascontiguousarray(matrix_q, dtype=np.int8)
-    sc_c = np.ascontiguousarray(scales.ravel(), dtype=np.float32)
-    q_c = np.ascontiguousarray(query.ravel(), dtype=np.float32)
-    if sc_c.shape[0] != n or q_c.shape[0] != dim:
-        return None
-
-    k_eff = min(n, int(top_k))
-    out_idx = np.empty((k_eff,), dtype=np.int32)
-    out_scores = np.empty((k_eff,), dtype=np.float32)
-    written = int(
-        lib.native_cosine_topk_i8(
-            mq_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-            sc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             q_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             n,
             dim,

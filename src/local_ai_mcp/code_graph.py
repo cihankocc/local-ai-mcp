@@ -39,77 +39,6 @@ C_LIKE_EXTS = {
 }
 CODE_EXTS = PY_EXTS | KOTLIN_EXTS | JS_EXTS | C_LIKE_EXTS
 
-NON_CALL_KEYWORDS = {
-    "if",
-    "for",
-    "while",
-    "switch",
-    "when",
-    "return",
-    "sizeof",
-    "catch",
-    "new",
-    "typeof",
-    "function",
-    "class",
-    "object",
-    "interface",
-    "fun",
-    "val",
-    "var",
-    "else",
-    "do",
-    "try",
-    "throw",
-    "delete",
-    "await",
-    "export",
-    "import",
-    "super",
-    "this",
-    "override",
-    "foreach",
-    "using",
-    "lock",
-    "synchronized",
-    "checked",
-    "unchecked",
-    "nameof",
-    "static_cast",
-    "dynamic_cast",
-    "reinterpret_cast",
-    "const_cast",
-    "decltype",
-    "alignof",
-    "noexcept",
-}
-
-_C_FUNC_RE = re.compile(
-    r"^[ \t]*(?:[A-Za-z_][\w:*&<>\s]*?\s+)?([A-Za-z_]\w*)\s*\(([^;{}]*)\)\s*(?:const\s*)?(?:noexcept\s*)?(?:async\s*)?(?:->\s*[^{\n]+)?\{",
-    re.MULTILINE,
-)
-_JS_FUNC_RE = re.compile(
-    r"^[ \t]*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{",
-    re.MULTILINE,
-)
-_JS_ARROW_RE = re.compile(
-    r"^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>\s*\{",
-    re.MULTILINE,
-)
-_CLASS_STRUCT_RE = re.compile(
-    r"^[ \t]*(?:(?:export|default|abstract|sealed|static|final|partial|public|private|protected|internal)\s+)*(?:class|struct|interface|enum(?:\s+class)?|record|mixin)\s+([A-Za-z_]\w*)[^{;\n]*\{",
-    re.MULTILINE,
-)
-_KT_CLASS_RE = re.compile(
-    r"^[ \t]*(?:(?:public|private|protected|internal|abstract|sealed|open|data|enum|inner|annotation|value|companion)\s+)*(?:class|object|interface)\s+([A-Za-z_]\w*)",
-    re.MULTILINE,
-)
-_KT_FUNC_RE = re.compile(
-    r"^[ \t]*(?:@[A-Za-z_]\w*(?:\([^)\n]*\))?[ \t]*)*(?:(?:public|private|protected|internal|override|open|final|abstract|suspend|inline|tailrec|operator|infix|external)\s+)*fun\s+(?:<[^>\n]+>\s+)?(?:[A-Za-z_][\w.<>?]*\.)?([A-Za-z_]\w*)\s*\(",
-    re.MULTILINE,
-)
-_CALL_IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-
 
 def _dotted_name(node: ast.AST) -> str | None:
     if isinstance(node, ast.Name):
@@ -125,26 +54,6 @@ def _module_prefix(rel_path: str) -> str:
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts) if parts else Path(rel_path).stem
-
-
-def _find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
-    depth = 0
-    n = len(text)
-    i = open_idx
-    while i < n:
-        ch = text[i]
-        if ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    return n - 1
-
-
-def _find_matching_brace(text: str, open_brace_idx: int) -> int:
-    return _find_matching_delim(text, open_brace_idx, "{", "}")
 
 
 def _extract_file_imports(text: str, ext: str) -> list[str]:
@@ -274,211 +183,8 @@ def _extract_python_symbols(
     return symbols, raw_edges
 
 
-def _extract_kotlin_symbols(
-    text: str, rel_path: str, abs_path: str
-) -> tuple[list[dict[str, Any]], list[tuple[str, str, str, float]]]:
-    prefix = _module_prefix(rel_path)
-    symbols: list[dict[str, Any]] = []
-    raw_edges: list[tuple[str, str, str, float]] = []
-    seen_spans: set[tuple[int, str]] = set()
-    class_spans: list[tuple[int, int, str]] = []
-
-    for m in _KT_CLASS_RE.finditer(text):
-        name = m.group(1)
-        if name in NON_CALL_KEYWORDS:
-            continue
-        start_line = text.count("\n", 0, m.start()) + 1
-        if (start_line, name) in seen_spans:
-            continue
-        seen_spans.add((start_line, name))
-
-        cursor = m.end()
-        # Skip optional generic params <...> and primary constructor (...)
-        n = len(text)
-        while cursor < n and text[cursor] in " \t":
-            cursor += 1
-        if cursor < n and text[cursor] == "<":
-            cursor = _find_matching_delim(text, cursor, "<", ">") + 1
-        while cursor < n and text[cursor] in " \t\r\n":
-            cursor += 1
-        if cursor < n and text[cursor] == "(":
-            cursor = _find_matching_delim(text, cursor, "(", ")") + 1
-
-        line_end = text.find("\n", cursor)
-        if line_end == -1:
-            line_end = n
-        brace_idx = text.find("{", cursor, min(n, cursor + 240))
-        header_end = brace_idx if brace_idx != -1 else line_end
-        tail_header = text[cursor:header_end]
-
-        qual = f"{prefix}.{name}"
-        if brace_idx != -1:
-            close_idx = _find_matching_brace(text, brace_idx)
-            end_line = text.count("\n", 0, close_idx) + 1
-            class_spans.append((start_line, end_line, qual))
-        else:
-            end_line = text.count("\n", 0, header_end) + 1
-
-        header = " ".join(text[m.start() : header_end].split())[:160]
-        symbols.append(
-            {
-                "qualname": qual,
-                "name": name,
-                "kind": "class",
-                "rel_path": rel_path,
-                "abs_path": abs_path,
-                "start_line": start_line,
-                "end_line": end_line,
-                "signature": header,
-                "docstring": "",
-            }
-        )
-        if ":" in tail_header:
-            inh_part = tail_header.split(":", 1)[1]
-            for base_m in re.finditer(r"\b([A-Z][A-Za-z0-9_]*)\b", inh_part):
-                raw_edges.append((qual, base_m.group(1), "inherits", 1.5))
-
-    for m in _KT_FUNC_RE.finditer(text):
-        name = m.group(1)
-        if name in NON_CALL_KEYWORDS:
-            continue
-        start_line = text.count("\n", 0, m.start()) + 1
-        if (start_line, name) in seen_spans:
-            continue
-
-        open_paren = text.find("(", m.start(), m.end() + 2)
-        if open_paren == -1:
-            continue
-        close_paren = _find_matching_delim(text, open_paren, "(", ")")
-        cursor = close_paren + 1
-        n = len(text)
-
-        # Find '{' or '=' starting the function body (before next 'fun ' declaration)
-        body_start_kind = None
-        body_anchor = -1
-        scan_limit = min(n, cursor + 300)
-        while cursor < scan_limit:
-            ch = text[cursor]
-            if ch == "{":
-                body_start_kind = "block"
-                body_anchor = cursor
-                break
-            if ch == "=":
-                body_start_kind = "expr"
-                body_anchor = cursor
-                break
-            if ch == ";":
-                break
-            cursor += 1
-        if body_start_kind is None:
-            continue
-
-        seen_spans.add((start_line, name))
-        if body_start_kind == "block":
-            close_idx = _find_matching_brace(text, body_anchor)
-            end_line = text.count("\n", 0, close_idx) + 1
-            body = text[body_anchor + 1 : close_idx]
-        else:
-            line_end = text.find("\n", body_anchor)
-            if line_end == -1:
-                line_end = n
-            open_expr_brace = text.find("{", body_anchor, line_end)
-            if open_expr_brace != -1:
-                close_idx = _find_matching_brace(text, open_expr_brace)
-                end_line = text.count("\n", 0, close_idx) + 1
-                body = text[body_anchor + 1 : close_idx]
-            else:
-                end_line = text.count("\n", 0, line_end) + 1
-                body = text[body_anchor + 1 : line_end]
-
-        header = " ".join(text[m.start() : body_anchor].split())[:160]
-        enclosing = [q for s_ln, e_ln, q in class_spans if s_ln <= start_line <= e_ln]
-        owner = enclosing[-1] if enclosing else prefix
-        kind = "method" if enclosing else "function"
-        qual = f"{owner}.{name}"
-
-        symbols.append(
-            {
-                "qualname": qual,
-                "name": name,
-                "kind": kind,
-                "rel_path": rel_path,
-                "abs_path": abs_path,
-                "start_line": start_line,
-                "end_line": end_line,
-                "signature": header,
-                "docstring": "",
-            }
-        )
-        for cm in _CALL_IDENT_RE.finditer(body):
-            callee = cm.group(1)
-            if callee not in NON_CALL_KEYWORDS and callee != name:
-                raw_edges.append((qual, callee, "calls", 1.0))
-
-    return symbols, raw_edges
-
-
-def _extract_regex_symbols(
-    text: str, rel_path: str, abs_path: str, ext: str
-) -> tuple[list[dict[str, Any]], list[tuple[str, str, str, float]]]:
-    if ext in KOTLIN_EXTS:
-        return _extract_kotlin_symbols(text, rel_path, abs_path)
-
-    prefix = _module_prefix(rel_path)
-    symbols: list[dict[str, Any]] = []
-    raw_edges: list[tuple[str, str, str, float]] = []
-    seen_spans: set[tuple[int, str]] = set()
-    is_js = ext in JS_EXTS
-
-    patterns: list[tuple[str, re.Pattern[str]]] = [("class", _CLASS_STRUCT_RE)]
-    if is_js:
-        patterns.extend([("function", _JS_FUNC_RE), ("function", _JS_ARROW_RE)])
-    else:
-        patterns.append(("function", _C_FUNC_RE))
-
-    for kind, pattern in patterns:
-        for m in pattern.finditer(text):
-            name = m.group(1)
-            if name in NON_CALL_KEYWORDS:
-                continue
-            start_line = text.count("\n", 0, m.start()) + 1
-            if (start_line, name) in seen_spans:
-                continue
-            seen_spans.add((start_line, name))
-
-            brace_idx = text.find("{", m.start(), m.end() + 1)
-            if brace_idx == -1:
-                continue
-            close_idx = _find_matching_brace(text, brace_idx)
-            end_line = text.count("\n", 0, close_idx) + 1
-            body = text[brace_idx + 1 : close_idx]
-            header = " ".join(text[m.start() : brace_idx].split())[:160]
-            qual = f"{prefix}.{name}"
-
-            symbols.append(
-                {
-                    "qualname": qual,
-                    "name": name,
-                    "kind": kind,
-                    "rel_path": rel_path,
-                    "abs_path": abs_path,
-                    "start_line": start_line,
-                    "end_line": end_line,
-                    "signature": header,
-                    "docstring": "",
-                }
-            )
-            if kind == "function":
-                for cm in _CALL_IDENT_RE.finditer(body):
-                    callee = cm.group(1)
-                    if callee not in NON_CALL_KEYWORDS and callee != name:
-                        raw_edges.append((qual, callee, "calls", 1.0))
-
-    return symbols, raw_edges
-
-
 class CodeGraphIndex:
-    """Persistent AST/regex call graph with semantic resolution and Dijkstra queries."""
+    """Persistent AST/Tree-sitter call graph with index-only resolution and C++ CSR Dijkstra."""
 
     def __init__(
         self,
@@ -547,6 +253,7 @@ class CodeGraphIndex:
                 );
                 CREATE INDEX IF NOT EXISTS idx_gfiles_proj ON graph_files(project_id);
                 CREATE INDEX IF NOT EXISTS idx_gsym_proj ON graph_symbols(project_id);
+                CREATE INDEX IF NOT EXISTS idx_gsym_lookup ON graph_symbols(project_id, qualname, name);
                 CREATE INDEX IF NOT EXISTS idx_gedge_proj ON graph_edges(project_id);
                 CREATE INDEX IF NOT EXISTS idx_gedge_src ON graph_edges(src_symbol_id);
                 CREATE INDEX IF NOT EXISTS idx_gedge_dst ON graph_edges(dst_symbol_id);
@@ -643,7 +350,7 @@ class CodeGraphIndex:
         parsed_files = 0
         reparsed_files = 0
         cached_files = 0
-        parser_breakdown = {"python_ast": 0, "tree_sitter": 0, "regex": 0}
+        parser_breakdown = {"python_ast": 0, "tree_sitter": 0, "unsupported": 0}
         seen_rel_paths: set[str] = set()
         upserted_file_cache: list[tuple[str, str, str, str, str, str]] = []
 
@@ -687,8 +394,8 @@ class CodeGraphIndex:
                         syms, edges = ts_res
                         parser_used = "tree_sitter"
                     else:
-                        syms, edges = _extract_regex_symbols(text, rel_path, str(fpath), ext)
-                        parser_used = "regex"
+                        syms, edges = [], []
+                        parser_used = "unsupported"
                 parser_breakdown[parser_used] += 1
                 reparsed_files += 1
                 upserted_file_cache.append(
@@ -1054,37 +761,76 @@ class CodeGraphIndex:
             "signature": sym["signature"],
         }
 
+    @staticmethod
+    def _symbol_row_by_id(conn: sqlite3.Connection, sid: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT
+                s.id, s.project_id, p.name AS project_name,
+                s.qualname, s.name, s.kind, s.rel_path, s.abs_path,
+                s.start_line, s.end_line, s.signature
+            FROM graph_symbols s
+            JOIN graph_projects p ON s.project_id = p.id
+            WHERE s.id = ?
+            """,
+            (int(sid),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
     def _resolve_symbol(
         self, query: str, project: str | None = None
     ) -> tuple[dict[str, Any] | None, str]:
-        symbols = self._load_symbols(project)
-        if not symbols or not query.strip():
-            return None, "none"
-
         q = query.strip()
+        if not q:
+            return None, "none"
         q_low = q.lower()
-
-        for sym in symbols:
-            if sym["qualname"] == q or sym["name"] == q:
-                return sym, "exact"
-
-        for sym in symbols:
-            if sym["qualname"].lower() == q_low or sym["name"].lower() == q_low:
-                return sym, "exact"
-
         suffix = "." + q_low
-        for sym in symbols:
-            if sym["qualname"].lower().endswith(suffix):
-                return sym, "substring"
 
-        sub_matches = [
-            sym
-            for sym in symbols
-            if q_low in sym["qualname"].lower() or q_low in sym["name"].lower()
-        ]
-        if sub_matches:
-            sub_matches.sort(key=lambda s: len(s["qualname"]))
-            return sub_matches[0], "substring"
+        with self._connect() as conn:
+            scope = ""
+            sp: tuple[Any, ...] = ()
+            if project and project.strip():
+                prow = conn.execute(
+                    "SELECT id FROM graph_projects WHERE name = ?", (project.strip(),)
+                ).fetchone()
+                if prow is None:
+                    return None, "none"
+                scope = " AND project_id = ?"
+                sp = (int(prow["id"]),)
+
+            checks: tuple[tuple[str, str, tuple[Any, ...]], ...] = (
+                (
+                    "exact",
+                    f"SELECT id FROM graph_symbols WHERE (qualname = ? OR name = ?){scope} ORDER BY id LIMIT 1",
+                    (q, q),
+                ),
+                (
+                    "exact",
+                    f"SELECT id FROM graph_symbols WHERE (lower(qualname) = ? OR lower(name) = ?){scope} ORDER BY id LIMIT 1",
+                    (q_low, q_low),
+                ),
+                (
+                    "substring",
+                    f"SELECT id FROM graph_symbols WHERE substr(lower(qualname), -?) = ?{scope} ORDER BY id LIMIT 1",
+                    (len(suffix), suffix),
+                ),
+                (
+                    "substring",
+                    f"SELECT id FROM graph_symbols WHERE (instr(lower(qualname), ?) > 0 OR instr(lower(name), ?) > 0){scope} ORDER BY length(qualname), id LIMIT 1",
+                    (q_low, q_low),
+                ),
+            )
+            for mode, sql, base_params in checks:
+                hit = conn.execute(sql, base_params + sp).fetchone()
+                if hit is not None:
+                    sym_row = self._symbol_row_by_id(conn, int(hit["id"]))
+                    if sym_row is not None:
+                        return sym_row, mode
+
+        # Semantic / lexical offline fallback (loads embeddings only when lexical lookups miss)
+        symbols = self._load_symbols(project)
+        if not symbols:
+            return None, "none"
 
         try:
             q_vec = _normalize_vector(self.embed_fn([f"search_query: {q}"])[0])
