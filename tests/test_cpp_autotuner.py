@@ -110,3 +110,6 @@ def test_cpp_autotuner_asan_gate_and_cuda_surrogate() -> None:
     assert res["best_median_us"] > 0
     assert res["surrogate_backend"] == "cuda_warp_dll"
     assert len(res["leaderboard"]) >= 2
+    failed = [t for t in res["trials"] if not t["passed"]]
+    assert failed
+    assert any("AddressSanitizer" in (t.get("reason") or "") or "Stage 1" in (t.get("reason") or "") for t in failed)

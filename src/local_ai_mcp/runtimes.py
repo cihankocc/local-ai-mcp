@@ -14,6 +14,10 @@ import httpx
 from .config import DEFAULT_CHAT_MODEL, DEFAULT_EMBED_MODEL, DEFAULT_NUM_CTX, LM_STUDIO_URL, OLLAMA_URL
 
 
+_EMBED_MODEL_CACHE: dict[str, tuple[float, str]] = {}
+_EMBED_CACHE_TTL_S = 30.0
+
+
 def _http_client(timeout_s: float) -> httpx.Client:
     """Create an HTTP client that bypasses system proxy settings for localhost."""
     return httpx.Client(trust_env=False, timeout=timeout_s)
@@ -59,13 +63,23 @@ def _match_model_id(requested: str, available: list[str]) -> str | None:
     return None
 
 
+def _parse_optional_int(raw: str) -> int | None:
+    txt = raw.strip()
+    if not txt or "N/A" in txt or "not supported" in txt.lower():
+        return None
+    try:
+        return int(float(txt))
+    except ValueError:
+        return None
+
+
 def get_gpu_status() -> dict[str, Any]:
-    """Query nvidia-smi for GPU memory telemetry."""
+    """Query nvidia-smi for GPU memory, compute capability, temperature, and utilization telemetry."""
     try:
         proc = subprocess.run(
             [
                 "nvidia-smi",
-                "--query-gpu=name,memory.total,memory.used,memory.free",
+                "--query-gpu=name,compute_cap,temperature.gpu,utilization.gpu,memory.total,memory.used,memory.free",
                 "--format=csv,noheader,nounits",
             ],
             stdin=subprocess.DEVNULL,
@@ -85,13 +99,20 @@ def get_gpu_status() -> dict[str, Any]:
             if not line:
                 continue
             parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 4:
+            if len(parts) >= 7:
+                cap = parts[1].strip()
+                cap_clean = cap if cap and "N/A" not in cap else ""
+                sm_arch = f"sm_{cap_clean.replace('.', '')}" if cap_clean else None
                 gpus.append(
                     {
                         "name": parts[0],
-                        "total_mb": int(float(parts[1])),
-                        "used_mb": int(float(parts[2])),
-                        "free_mb": int(float(parts[3])),
+                        "compute_cap": cap_clean or None,
+                        "sm_arch": sm_arch,
+                        "temperature_c": _parse_optional_int(parts[2]),
+                        "utilization_pct": _parse_optional_int(parts[3]),
+                        "total_mb": int(float(parts[4])),
+                        "used_mb": int(float(parts[5])),
+                        "free_mb": int(float(parts[6])),
                     }
                 )
         if not gpus:
@@ -100,6 +121,10 @@ def get_gpu_status() -> dict[str, Any]:
         return {
             "available": True,
             "name": first["name"],
+            "compute_cap": first["compute_cap"],
+            "sm_arch": first["sm_arch"],
+            "temperature_c": first["temperature_c"],
+            "utilization_pct": first["utilization_pct"],
             "total_mb": first["total_mb"],
             "used_mb": first["used_mb"],
             "free_mb": first["free_mb"],
@@ -217,6 +242,17 @@ def ensure_embed_model_loaded(model: str = DEFAULT_EMBED_MODEL) -> dict[str, Any
     raise RuntimeError(f"Model '{model}' was loaded via `lms` but did not appear in /v1/models.")
 
 
+def _resolve_cached_embed_model(model: str) -> str:
+    now = time.monotonic()
+    cached = _EMBED_MODEL_CACHE.get(model)
+    if cached is not None and (now - cached[0]) < _EMBED_CACHE_TTL_S:
+        return cached[1]
+    loaded = ensure_embed_model_loaded(model)
+    resolved = str(loaded["model"])
+    _EMBED_MODEL_CACHE[model] = (now, resolved)
+    return resolved
+
+
 def embed_texts(
     texts: list[str],
     model: str = DEFAULT_EMBED_MODEL,
@@ -226,20 +262,29 @@ def embed_texts(
     if not texts:
         return []
 
-    loaded = ensure_embed_model_loaded(model)
-    resolved_model = loaded["model"]
-
+    resolved_model = _resolve_cached_embed_model(model)
     sanitized = [(t[:6000] if t and t.strip() else " ") for t in texts]
     vectors: list[list[float]] = []
 
     with _http_client(60.0) as client:
         for i in range(0, len(sanitized), max(1, batch_size)):
             batch = sanitized[i : i + max(1, batch_size)]
-            resp = client.post(
-                f"{LM_STUDIO_URL}/v1/embeddings",
-                json={"model": resolved_model, "input": batch},
-            )
-            resp.raise_for_status()
+            try:
+                resp = client.post(
+                    f"{LM_STUDIO_URL}/v1/embeddings",
+                    json={"model": resolved_model, "input": batch},
+                )
+                resp.raise_for_status()
+            except Exception:
+                _EMBED_MODEL_CACHE.pop(model, None)
+                loaded = ensure_embed_model_loaded(model)
+                resolved_model = str(loaded["model"])
+                _EMBED_MODEL_CACHE[model] = (time.monotonic(), resolved_model)
+                resp = client.post(
+                    f"{LM_STUDIO_URL}/v1/embeddings",
+                    json={"model": resolved_model, "input": batch},
+                )
+                resp.raise_for_status()
             data = resp.json().get("data", [])
             data.sort(key=lambda item: item.get("index", 0))
             for item in data:
@@ -389,48 +434,41 @@ def ollama_unload_all() -> dict[str, Any]:
     return {"ok": len(errors) == 0, "unloaded": unloaded, "errors": errors}
 
 
-def local_chat(
+def _chat_with_client(
+    client: httpx.Client,
     prompt: str,
-    system: str = "",
-    model: str = DEFAULT_CHAT_MODEL,
-    backend: str = "ollama",
-    temperature: float = 0.2,
-    max_tokens: int = 1024,
-    keep_alive: str = "5m",
-    num_ctx: int | None = None,
+    system: str,
+    model: str,
+    backend_norm: str,
+    temperature: float,
+    max_tokens: int,
+    keep_alive: str,
+    num_ctx: int | None,
 ) -> dict[str, Any]:
-    """Run a chat completion against Ollama (default) or an already-loaded LM Studio model."""
-    backend_norm = (backend or "ollama").strip().lower()
     messages: list[dict[str, str]] = []
     if system and system.strip():
         messages.append({"role": "system", "content": system.strip()})
     messages.append({"role": "user", "content": prompt})
 
     t0 = time.perf_counter()
-
     if backend_norm == "ollama":
-        status = ensure_ollama_running()
-        if not status["running"]:
-            return {"ok": False, "backend": "ollama", "model": model, "error": status.get("error")}
-
         try:
-            with _http_client(180.0) as client:
-                resp = client.post(
-                    f"{OLLAMA_URL}/api/chat",
-                    json={
-                        "model": model,
-                        "messages": messages,
-                        "stream": False,
-                        "keep_alive": keep_alive,
-                        "options": {
-                            "temperature": float(temperature),
-                            "num_predict": int(max_tokens),
-                            "num_ctx": int(num_ctx or DEFAULT_NUM_CTX),
-                        },
+            resp = client.post(
+                f"{OLLAMA_URL}/api/chat",
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "stream": False,
+                    "keep_alive": keep_alive,
+                    "options": {
+                        "temperature": float(temperature),
+                        "num_predict": int(max_tokens),
+                        "num_ctx": int(num_ctx or DEFAULT_NUM_CTX),
                     },
-                )
-                resp.raise_for_status()
-                data = resp.json()
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             msg = data.get("message") or {}
             return {
@@ -446,10 +484,66 @@ def local_chat(
             return {"ok": False, "backend": "ollama", "model": model, "error": str(exc)}
 
     if backend_norm == "lmstudio":
+        try:
+            resp = client.post(
+                f"{LM_STUDIO_URL}/v1/chat/completions",
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "temperature": float(temperature),
+                    "max_tokens": int(max_tokens),
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            choices = data.get("choices") or []
+            content = ""
+            if choices and isinstance(choices[0], dict):
+                content = ((choices[0].get("message") or {}).get("content") or "").strip()
+            usage = data.get("usage") or {}
+            return {
+                "ok": True,
+                "backend": "lmstudio",
+                "model": model,
+                "content": content,
+                "latency_ms": latency_ms,
+                "prompt_eval_count": usage.get("prompt_tokens"),
+                "eval_count": usage.get("completion_tokens"),
+            }
+        except Exception as exc:
+            return {"ok": False, "backend": "lmstudio", "model": model, "error": str(exc)}
+
+    return {
+        "ok": False,
+        "backend": backend_norm,
+        "model": model,
+        "error": f"Unsupported backend '{backend_norm}'. Expected 'ollama' or 'lmstudio'.",
+    }
+
+
+def local_chat(
+    prompt: str,
+    system: str = "",
+    model: str = DEFAULT_CHAT_MODEL,
+    backend: str = "ollama",
+    temperature: float = 0.2,
+    max_tokens: int = 1024,
+    keep_alive: str = "5m",
+    num_ctx: int | None = None,
+) -> dict[str, Any]:
+    """Run a chat completion against Ollama (default) or an already-loaded LM Studio model."""
+    backend_norm = (backend or "ollama").strip().lower()
+    resolved_model = model
+
+    if backend_norm == "ollama":
+        status = ensure_ollama_running()
+        if not status["running"]:
+            return {"ok": False, "backend": "ollama", "model": model, "error": status.get("error")}
+    elif backend_norm == "lmstudio":
         status = ensure_lmstudio_running()
         if not status["running"]:
             return {"ok": False, "backend": "lmstudio", "model": model, "error": status.get("error")}
-
         matched = _match_model_id(model, status["models"])
         if not matched:
             return {
@@ -463,44 +557,27 @@ def local_chat(
                     f"backend='ollama' with '{DEFAULT_CHAT_MODEL}'."
                 ),
             }
+        resolved_model = matched
+    else:
+        return {
+            "ok": False,
+            "backend": backend_norm,
+            "model": model,
+            "error": f"Unsupported backend '{backend}'. Expected 'ollama' or 'lmstudio'.",
+        }
 
-        try:
-            with _http_client(180.0) as client:
-                resp = client.post(
-                    f"{LM_STUDIO_URL}/v1/chat/completions",
-                    json={
-                        "model": matched,
-                        "messages": messages,
-                        "temperature": float(temperature),
-                        "max_tokens": int(max_tokens),
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            choices = data.get("choices") or []
-            content = ""
-            if choices and isinstance(choices[0], dict):
-                content = ((choices[0].get("message") or {}).get("content") or "").strip()
-            usage = data.get("usage") or {}
-            return {
-                "ok": True,
-                "backend": "lmstudio",
-                "model": matched,
-                "content": content,
-                "latency_ms": latency_ms,
-                "prompt_eval_count": usage.get("prompt_tokens"),
-                "eval_count": usage.get("completion_tokens"),
-            }
-        except Exception as exc:
-            return {"ok": False, "backend": "lmstudio", "model": matched, "error": str(exc)}
-
-    return {
-        "ok": False,
-        "backend": backend_norm,
-        "model": model,
-        "error": f"Unsupported backend '{backend}'. Expected 'ollama' or 'lmstudio'.",
-    }
+    with _http_client(180.0) as client:
+        return _chat_with_client(
+            client=client,
+            prompt=prompt,
+            system=system,
+            model=resolved_model,
+            backend_norm=backend_norm,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            keep_alive=keep_alive,
+            num_ctx=num_ctx,
+        )
 
 
 def local_batch_process(
@@ -510,41 +587,74 @@ def local_batch_process(
     backend: str = "ollama",
     max_tokens_per_item: int = 256,
 ) -> dict[str, Any]:
-    """Process a batch of text items sequentially against a warmed local LLM."""
+    """Process a batch of text items sequentially using a single keep-alive HTTP client."""
     if not items:
         return {"ok": False, "error": "items must be a non-empty list of strings."}
+
+    backend_norm = (backend or "ollama").strip().lower()
+    resolved_model = model
+    if backend_norm == "ollama":
+        status = ensure_ollama_running()
+        if not status["running"]:
+            return {"ok": False, "backend": "ollama", "model": model, "error": status.get("error")}
+    elif backend_norm == "lmstudio":
+        status = ensure_lmstudio_running()
+        if not status["running"]:
+            return {"ok": False, "backend": "lmstudio", "model": model, "error": status.get("error")}
+        matched = _match_model_id(model, status["models"])
+        if not matched:
+            return {
+                "ok": False,
+                "backend": "lmstudio",
+                "model": model,
+                "loaded_models": status["models"],
+                "error": f"Model '{model}' is not loaded in LM Studio.",
+            }
+        resolved_model = matched
+    else:
+        return {
+            "ok": False,
+            "backend": backend_norm,
+            "model": model,
+            "error": f"Unsupported backend '{backend}'. Expected 'ollama' or 'lmstudio'.",
+        }
 
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = []
     succeeded = 0
+    instr_clean = instruction.strip()
 
-    for idx, item in enumerate(items):
-        prompt = f"{instruction.strip()}\n\n---\n{item}"
-        res = local_chat(
-            prompt=prompt,
-            model=model,
-            backend=backend,
-            temperature=0.1,
-            max_tokens=max_tokens_per_item,
-            keep_alive="5m",
-        )
-        if res.get("ok"):
-            succeeded += 1
-        results.append(
-            {
-                "index": idx,
-                "ok": bool(res.get("ok")),
-                "input_preview": item[:120],
-                "output": res.get("content", ""),
-                "latency_ms": res.get("latency_ms"),
-                "error": res.get("error"),
-            }
-        )
+    with _http_client(180.0) as client:
+        for idx, item in enumerate(items):
+            prompt = f"{instr_clean}\n\n---\n{item}"
+            res = _chat_with_client(
+                client=client,
+                prompt=prompt,
+                system="",
+                model=resolved_model,
+                backend_norm=backend_norm,
+                temperature=0.1,
+                max_tokens=max_tokens_per_item,
+                keep_alive="5m",
+                num_ctx=None,
+            )
+            if res.get("ok"):
+                succeeded += 1
+            results.append(
+                {
+                    "index": idx,
+                    "ok": bool(res.get("ok")),
+                    "input_preview": item[:120],
+                    "output": res.get("content", ""),
+                    "latency_ms": res.get("latency_ms"),
+                    "error": res.get("error"),
+                }
+            )
 
     return {
         "ok": succeeded == len(items),
-        "backend": backend,
-        "model": model,
+        "backend": backend_norm,
+        "model": resolved_model,
         "total_items": len(items),
         "succeeded": succeeded,
         "total_latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),

@@ -179,7 +179,9 @@ def autotune_cpp_kernel(
             "iqr_pct": bench.get("iqr_pct") if passed else None,
             "vec_loops": int(s2.get("vec_loops", 0)) if s2 else 0,
             "packed_simd_insns": int(s2.get("packed_simd_insns", 0)) if s2 else 0,
-            "reason": None if passed else (s1.get("sanitizer_report") or res.get("compiler_stderr") or "Verification failed"),
+            "reason": None
+            if passed
+            else (s1.get("report") or res.get("sanitizer_report") or res.get("compiler_stderr") or "Verification failed"),
         }
         evaluated[idx_tup] = trial
         if idx_tup in unvisited:

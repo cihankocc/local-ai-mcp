@@ -23,6 +23,7 @@ _EXT_TO_LANG: dict[str, str] = {
     ".hh": "cpp",
     ".cu": "cpp",
     ".cuh": "cpp",
+    ".ino": "cpp",
     ".js": "javascript",
     ".jsx": "javascript",
     ".mjs": "javascript",
@@ -237,15 +238,13 @@ def _extract_func_name_and_receiver(node: Any, raw_bytes: bytes, lang: str) -> t
 
 
 def _extract_callee_name(call_node: Any, raw_bytes: bytes, caller_name: str) -> str | None:
-    """Extract clean target symbol name from AST call/invocation node."""
-    # Prefer the function/macro target subnode before argument lists
+    """Extract qualified or bare callee name (e.g. `obj.method`, `Ns.fn`, `helper`) from AST node."""
     target = (
         call_node.child_by_field_name("function")
         or call_node.child_by_field_name("name")
         or call_node.child_by_field_name("macro")
     )
     if target is None:
-        # Take first non-argument child
         for child in call_node.children:
             if child.type not in {"arguments", "argument_list", "call_suffix", "value_arguments"}:
                 target = child
@@ -256,15 +255,20 @@ def _extract_callee_name(call_node: Any, raw_bytes: bytes, caller_name: str) -> 
     txt = _node_text(target, raw_bytes).strip()
     if not txt:
         return None
-    # Strip trailing type args or whitespace before identifier match
-    txt = txt.split("<", 1)[0].strip()
+    # Strip trailing generic/template args or call arguments before extracting identifier chain
+    txt = txt.split("<", 1)[0].split("(", 1)[0].strip()
     parts = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", txt)
     if not parts:
         return None
     tail = parts[-1]
-    if tail in _IGNORED_CALLS or tail == caller_name or len(tail) < 2:
+    if tail in _IGNORED_CALLS or len(tail) < 2:
         return None
-    return tail
+    if len(parts) == 1:
+        if tail == caller_name:
+            return None
+        return tail
+    qual = parts[-2]
+    return f"{qual}.{tail}"
 
 
 def _collect_calls_in_subtree(root: Any, raw_bytes: bytes, caller_name: str, lang: str) -> list[str]:
@@ -357,12 +361,22 @@ def extract_tree_sitter_symbols(
         )
         return uq
 
-    def visit(node: Any, scope_stack: list[str]) -> None:
+    def visit(node: Any, scope_stack: list[str], in_class: bool = False) -> None:
         if node.type in _COMMENT_AND_STRING_TYPES:
+            return
+
+        # Track C++ namespaces as scope prefixes without classifying top-level functions as methods
+        if node.type == "namespace_definition":
+            ns_node = node.child_by_field_name("name")
+            ns_name = _first_ident(ns_node, raw_bytes, ("namespace_identifier", "identifier")) if ns_node else None
+            next_scope = scope_stack + [ns_name] if ns_name else scope_stack
+            for child in node.children:
+                visit(child, next_scope, in_class)
             return
 
         # Handle Dart sibling (method_signature/function_signature + function_body)
         if lang == "dart" and node.type in {"class_body", "program"}:
+            in_cls_body = in_class or node.type == "class_body"
             children = node.children
             i = 0
             while i < len(children):
@@ -377,7 +391,7 @@ def extract_tree_sitter_symbols(
                         uq = add_symbol(
                             qual,
                             fn_name,
-                            "function",
+                            "method" if in_cls_body else "function",
                             start_line,
                             end_line,
                             " ".join(_node_text(ch, raw_bytes).split())[:160],
@@ -388,7 +402,7 @@ def extract_tree_sitter_symbols(
                                 raw_edges.append((uq, callee, "calls", 1.0))
                         i += 2 if body_node is not None else 1
                         continue
-                visit(ch, scope_stack)
+                visit(ch, scope_stack, in_cls_body)
                 i += 1
             return
 
@@ -409,7 +423,7 @@ def extract_tree_sitter_symbols(
                 for b in bases:
                     raw_edges.append((uq, b, "inherits", 0.8))
                 for child in node.children:
-                    visit(child, cls_scope)
+                    visit(child, cls_scope, True)
                 return
 
         if node.type in _FUNC_NODE_TYPES:
@@ -417,10 +431,11 @@ def extract_tree_sitter_symbols(
             if fn_name and fn_name not in _IGNORED_CALLS:
                 eff_scope = (scope_stack + [recv_type]) if (recv_type and recv_type not in scope_stack) else list(scope_stack)
                 fn_qual = f"{prefix}.{'.'.join(eff_scope + [fn_name])}"
+                fn_kind = "method" if (in_class or bool(recv_type)) else "function"
                 uq = add_symbol(
                     fn_qual,
                     fn_name,
-                    "function",
+                    fn_kind,
                     node.start_point[0] + 1,
                     node.end_point[0] + 1,
                     _build_header(node, raw_bytes),
@@ -441,7 +456,7 @@ def extract_tree_sitter_symbols(
                     uq = add_symbol(
                         fn_qual,
                         fn_name,
-                        "function",
+                        "method" if in_class else "function",
                         node.start_point[0] + 1,
                         node.end_point[0] + 1,
                         _build_header(node, raw_bytes),
@@ -452,7 +467,7 @@ def extract_tree_sitter_symbols(
                     return
 
         for child in node.children:
-            visit(child, scope_stack)
+            visit(child, scope_stack, in_class)
 
-    visit(tree.root_node, [])
+    visit(tree.root_node, [], False)
     return symbols, raw_edges

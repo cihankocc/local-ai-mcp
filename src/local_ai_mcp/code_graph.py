@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import heapq
+import json
 import os
 import re
 import sqlite3
@@ -441,6 +443,9 @@ class CodeGraphIndex:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         return conn
 
     def _init_schema(self) -> None:
@@ -452,6 +457,16 @@ class CodeGraphIndex:
                     name TEXT UNIQUE NOT NULL,
                     root_path TEXT NOT NULL,
                     updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS graph_files (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL REFERENCES graph_projects(id) ON DELETE CASCADE,
+                    rel_path TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    parser_used TEXT NOT NULL,
+                    symbols_json TEXT NOT NULL,
+                    edges_json TEXT NOT NULL,
+                    UNIQUE(project_id, rel_path)
                 );
                 CREATE TABLE IF NOT EXISTS graph_symbols (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -477,6 +492,7 @@ class CodeGraphIndex:
                     edge_type TEXT NOT NULL,
                     weight REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_gfiles_proj ON graph_files(project_id);
                 CREATE INDEX IF NOT EXISTS idx_gsym_proj ON graph_symbols(project_id);
                 CREATE INDEX IF NOT EXISTS idx_gedge_proj ON graph_edges(project_id);
                 CREATE INDEX IF NOT EXISTS idx_gedge_src ON graph_edges(src_symbol_id);
@@ -523,7 +539,7 @@ class CodeGraphIndex:
         max_files: int = 400,
         max_file_bytes: int = 1024 * 1024,
     ) -> dict[str, Any]:
-        """Extract symbols and call/inherit edges for a codebase and compute symbol embeddings."""
+        """Extract symbols and call/inherit edges with file-level SHA-256 + embedding caching."""
         t0 = time.perf_counter()
         root = Path(path).expanduser().resolve()
         if not root.exists() or not root.is_dir():
@@ -532,11 +548,45 @@ class CodeGraphIndex:
         proj_name = (project or root.name).strip() or "default"
         files = self._collect_code_files(root, max(1, int(max_files)))
 
+        existing_id: int | None = None
+        existing_root: str | None = None
+        cached_files_map: dict[str, tuple[str, str, str, str]] = {}
+        cached_vecs: dict[str, bytes] = {}
+        with self._connect() as conn:
+            existing_row = conn.execute(
+                "SELECT id, root_path FROM graph_projects WHERE name = ?", (proj_name,)
+            ).fetchone()
+            if existing_row is not None:
+                existing_id = int(existing_row["id"])
+                existing_root = str(existing_row["root_path"])
+                for gf in conn.execute(
+                    "SELECT rel_path, sha256, parser_used, symbols_json, edges_json FROM graph_files WHERE project_id = ?",
+                    (existing_id,),
+                ).fetchall():
+                    cached_files_map[str(gf["rel_path"])] = (
+                        str(gf["sha256"]),
+                        str(gf["parser_used"]),
+                        str(gf["symbols_json"]),
+                        str(gf["edges_json"]),
+                    )
+                for old in conn.execute(
+                    """
+                    SELECT kind, qualname, rel_path, signature, docstring, embedding
+                    FROM graph_symbols WHERE project_id = ?
+                    """,
+                    (existing_id,),
+                ).fetchall():
+                    cached_vecs[self._symbol_card(old)] = bytes(old["embedding"])
+
         all_symbols: list[dict[str, Any]] = []
         all_raw_edges: list[tuple[str, str, str, float]] = []
         used_qualnames: set[str] = set()
         parsed_files = 0
+        reparsed_files = 0
+        cached_files = 0
         parser_breakdown = {"python_ast": 0, "tree_sitter": 0, "regex": 0}
+        seen_rel_paths: set[str] = set()
+        upserted_file_cache: list[tuple[str, str, str, str, str]] = []
 
         for fpath in files:
             try:
@@ -548,53 +598,106 @@ class CodeGraphIndex:
             if b"\x00" in raw:
                 continue
 
-            text = raw.decode("utf-8", errors="replace")
             rel_path = fpath.relative_to(root).as_posix()
-            ext = fpath.suffix.lower()
+            sha256 = hashlib.sha256(raw).hexdigest()
+            seen_rel_paths.add(rel_path)
 
-            if ext in PY_EXTS:
-                syms, edges = _extract_python_symbols(text, rel_path, str(fpath))
-                parser_breakdown["python_ast"] += 1
+            cached_entry = cached_files_map.get(rel_path)
+            if (
+                cached_entry is not None
+                and cached_entry[0] == sha256
+                and existing_root == str(root)
+            ):
+                parser_used = cached_entry[1]
+                syms = json.loads(cached_entry[2])
+                edges = [tuple(e) for e in json.loads(cached_entry[3])]
+                if parser_used in parser_breakdown:
+                    parser_breakdown[parser_used] += 1
+                cached_files += 1
             else:
-                ts_res = ts_ast.extract_tree_sitter_symbols(text, rel_path, str(fpath), ext)
-                if ts_res is not None:
-                    syms, edges = ts_res
-                    parser_breakdown["tree_sitter"] += 1
+                text = raw.decode("utf-8", errors="replace")
+                ext = fpath.suffix.lower()
+                if ext in PY_EXTS:
+                    syms, edges = _extract_python_symbols(text, rel_path, str(fpath))
+                    parser_used = "python_ast"
                 else:
-                    syms, edges = _extract_regex_symbols(text, rel_path, str(fpath), ext)
-                    parser_breakdown["regex"] += 1
+                    ts_res = ts_ast.extract_tree_sitter_symbols(text, rel_path, str(fpath), ext)
+                    if ts_res is not None:
+                        syms, edges = ts_res
+                        parser_used = "tree_sitter"
+                    else:
+                        syms, edges = _extract_regex_symbols(text, rel_path, str(fpath), ext)
+                        parser_used = "regex"
+                parser_breakdown[parser_used] += 1
+                reparsed_files += 1
+                upserted_file_cache.append(
+                    (
+                        rel_path,
+                        sha256,
+                        parser_used,
+                        json.dumps(syms, ensure_ascii=False),
+                        json.dumps(edges, ensure_ascii=False),
+                    )
+                )
 
             rename_map: dict[str, str] = {}
             for sym in syms:
-                orig_q = sym["qualname"]
+                sym_copy = dict(sym)
+                orig_q = sym_copy["qualname"]
                 unique_q = orig_q
                 if unique_q in used_qualnames:
-                    unique_q = f"{orig_q}@{sym['start_line']}"
+                    unique_q = f"{orig_q}@{sym_copy['start_line']}"
                 while unique_q in used_qualnames:
                     unique_q = f"{unique_q}_"
                 used_qualnames.add(unique_q)
                 rename_map[orig_q] = unique_q
-                sym["qualname"] = unique_q
-                all_symbols.append(sym)
+                sym_copy["qualname"] = unique_q
+                all_symbols.append(sym_copy)
 
             for src_q, dst_name, etype, weight in edges:
-                all_raw_edges.append((rename_map.get(src_q, src_q), dst_name, etype, weight))
+                all_raw_edges.append(
+                    (rename_map.get(src_q, src_q), str(dst_name), str(etype), float(weight))
+                )
             parsed_files += 1
 
-        cached_vecs: dict[str, bytes] = {}
-        with self._connect() as conn:
-            existing_row = conn.execute(
-                "SELECT id FROM graph_projects WHERE name = ?", (proj_name,)
-            ).fetchone()
-            if existing_row is not None and all_symbols:
-                for old in conn.execute(
-                    """
-                    SELECT kind, qualname, rel_path, signature, docstring, embedding
-                    FROM graph_symbols WHERE project_id = ?
-                    """,
-                    (int(existing_row["id"]),),
-                ).fetchall():
-                    cached_vecs[self._symbol_card(old)] = bytes(old["embedding"])
+        now = time.time()
+        deleted_rels = [rel for rel in cached_files_map if rel not in seen_rel_paths]
+        if (
+            existing_id is not None
+            and existing_root == str(root)
+            and reparsed_files == 0
+            and not deleted_rels
+            and cached_files_map
+            and len(cached_vecs) == len(all_symbols)
+        ):
+            with self._connect() as conn:
+                conn.execute("UPDATE graph_projects SET updated_at = ? WHERE id = ?", (now, existing_id))
+                edge_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM graph_edges WHERE project_id = ?", (existing_id,)
+                    ).fetchone()[0]
+                )
+                res_edge_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM graph_edges WHERE project_id = ? AND dst_symbol_id IS NOT NULL",
+                        (existing_id,),
+                    ).fetchone()[0]
+                )
+            return {
+                "ok": True,
+                "project": proj_name,
+                "root_path": str(root),
+                "parsed_files": parsed_files,
+                "reparsed_files": 0,
+                "cached_files": cached_files,
+                "parser_breakdown": parser_breakdown,
+                "symbols_count": len(all_symbols),
+                "edges_count": edge_cnt,
+                "resolved_edges_count": res_edge_cnt,
+                "reused_embeddings": len(all_symbols),
+                "embedded_symbols": 0,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
 
         embeddings: list[np.ndarray] = []
         reused_embeddings = 0
@@ -621,19 +724,15 @@ class CodeGraphIndex:
                     embeddings[idx] = _normalize_vector(raw_v)
                 embedded_symbols = len(missing_cards)
 
-        now = time.time()
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id FROM graph_projects WHERE name = ?", (proj_name,)
-            ).fetchone()
-            if row is None:
+            if existing_id is None:
                 cur = conn.execute(
                     "INSERT INTO graph_projects(name, root_path, updated_at) VALUES (?, ?, ?)",
                     (proj_name, str(root), now),
                 )
                 project_id = int(cur.lastrowid)
             else:
-                project_id = int(row["id"])
+                project_id = existing_id
                 conn.execute(
                     "UPDATE graph_projects SET root_path = ?, updated_at = ? WHERE id = ?",
                     (str(root), now, project_id),
@@ -641,9 +740,29 @@ class CodeGraphIndex:
                 conn.execute("DELETE FROM graph_edges WHERE project_id = ?", (project_id,))
                 conn.execute("DELETE FROM graph_symbols WHERE project_id = ?", (project_id,))
 
+            if deleted_rels:
+                conn.executemany(
+                    "DELETE FROM graph_files WHERE project_id = ? AND rel_path = ?",
+                    [(project_id, rel) for rel in deleted_rels],
+                )
+            if upserted_file_cache:
+                conn.executemany(
+                    """
+                    INSERT INTO graph_files(
+                        project_id, rel_path, sha256, parser_used, symbols_json, edges_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id, rel_path) DO UPDATE SET
+                        sha256 = excluded.sha256,
+                        parser_used = excluded.parser_used,
+                        symbols_json = excluded.symbols_json,
+                        edges_json = excluded.edges_json
+                    """,
+                    [(project_id, *item) for item in upserted_file_cache],
+                )
+
             qual_to_id: dict[str, int] = {}
             qual_to_rel: dict[str, str] = {}
-            name_to_ids: dict[str, list[tuple[int, str]]] = {}
+            name_to_entries: dict[str, list[tuple[int, str, str]]] = {}
 
             for sym, vec in zip(all_symbols, embeddings):
                 cur = conn.execute(
@@ -670,7 +789,9 @@ class CodeGraphIndex:
                 sid = int(cur.lastrowid)
                 qual_to_id[sym["qualname"]] = sid
                 qual_to_rel[sym["qualname"]] = sym["rel_path"]
-                name_to_ids.setdefault(sym["name"], []).append((sid, sym["rel_path"]))
+                name_to_entries.setdefault(sym["name"], []).append(
+                    (sid, sym["rel_path"], sym["qualname"])
+                )
 
             resolved_count = 0
             edge_rows: list[tuple[Any, ...]] = []
@@ -682,7 +803,7 @@ class CodeGraphIndex:
                     continue
                 src_rel = qual_to_rel[src_q]
                 dst_id = self._resolve_edge_target(
-                    dst_name, src_rel, qual_to_id, name_to_ids
+                    dst_name, src_rel, src_q, qual_to_id, name_to_entries
                 )
                 if dst_id == src_id:
                     continue
@@ -709,6 +830,8 @@ class CodeGraphIndex:
             "project": proj_name,
             "root_path": str(root),
             "parsed_files": parsed_files,
+            "reparsed_files": reparsed_files,
+            "cached_files": cached_files,
             "parser_breakdown": parser_breakdown,
             "symbols_count": len(all_symbols),
             "edges_count": len(edge_rows),
@@ -722,36 +845,91 @@ class CodeGraphIndex:
     def _resolve_edge_target(
         dst_name: str,
         src_rel: str,
+        src_qual: str,
         qual_to_id: dict[str, int],
-        name_to_ids: dict[str, list[tuple[int, str]]],
+        name_to_entries: dict[str, list[tuple[int, str, str]]],
     ) -> int | None:
         if dst_name in qual_to_id:
             return qual_to_id[dst_name]
 
         suffix = "." + dst_name
-        suffix_hits = [sid for q, sid in qual_to_id.items() if q.endswith(suffix)]
+        suffix_hits = [(sid, q) for q, sid in qual_to_id.items() if q.endswith(suffix)]
         if len(suffix_hits) == 1:
-            return suffix_hits[0]
+            return suffix_hits[0][0]
+        if len(suffix_hits) > 1:
+            # Prefer same file if multiple modules end with `.qual.method`
+            for sid, q in suffix_hits:
+                if Path(src_rel).stem == q.split(".", 1)[0]:
+                    return sid
 
-        short_name = dst_name.split(".")[-1]
-        candidates = name_to_ids.get(short_name, [])
+        parts = dst_name.split(".")
+        short_name = parts[-1]
+        candidates = name_to_entries.get(short_name, [])
         if not candidates:
             return None
 
-        same_file = [sid for sid, rel in candidates if rel == src_rel]
+        src_class = src_qual.rsplit(".", 1)[0] if "." in src_qual else ""
+        src_dir = Path(src_rel).parent.as_posix()
+
+        if len(parts) >= 2:
+            qual = parts[-2]
+            qual_low = qual.lower()
+            if qual_low in {"self", "cls", "this", "super"}:
+                if src_class:
+                    same_class = [
+                        sid
+                        for sid, rel, qname in candidates
+                        if qname.startswith(src_class + ".") and rel == src_rel
+                    ]
+                    if len(same_class) == 1:
+                        return same_class[0]
+                same_file = [sid for sid, rel, _ in candidates if rel == src_rel]
+                if len(same_file) == 1:
+                    return same_file[0]
+                return same_file[0] if same_file else None
+
+            # Named qualifier: match file stem, enclosing class/namespace segment, or unique symbol
+            file_matches = [
+                sid for sid, rel, _ in candidates if Path(rel).stem.lower() == qual_low
+            ]
+            if len(file_matches) == 1:
+                return file_matches[0]
+            seg_matches = [
+                sid
+                for sid, _, qname in candidates
+                if any(seg.lower() == qual_low for seg in qname.split(".")[:-1])
+            ]
+            if len(seg_matches) == 1:
+                return seg_matches[0]
+            if file_matches:
+                return file_matches[0]
+            if seg_matches:
+                return seg_matches[0]
+            return candidates[0][0] if len(candidates) == 1 else None
+
+        # Unqualified call: same enclosing class -> same file -> unique project symbol -> unique dir symbol
+        if src_class:
+            same_class = [
+                sid
+                for sid, rel, qname in candidates
+                if qname.startswith(src_class + ".") and rel == src_rel
+            ]
+            if len(same_class) == 1:
+                return same_class[0]
+
+        same_file = [sid for sid, rel, _ in candidates if rel == src_rel]
         if same_file:
             return same_file[0]
 
-        if "." not in dst_name:
+        if len(candidates) == 1:
             return candidates[0][0]
 
-        parts = dst_name.split(".")
-        if len(parts) >= 2 and parts[-2] not in {"self", "cls", "super", "this"}:
-            mod_hint = parts[-2]
-            for sid, rel in candidates:
-                if Path(rel).stem == mod_hint:
-                    return sid
-        return candidates[0][0] if len(candidates) == 1 else None
+        same_dir = [
+            sid for sid, rel, _ in candidates if Path(rel).parent.as_posix() == src_dir
+        ]
+        if len(same_dir) == 1:
+            return same_dir[0]
+        return None
 
     def _load_symbols(self, project: str | None) -> list[dict[str, Any]]:
         sql = """
@@ -819,21 +997,41 @@ class CodeGraphIndex:
             sub_matches.sort(key=lambda s: len(s["qualname"]))
             return sub_matches[0], "substring"
 
-        q_vec = _normalize_vector(self.embed_fn([f"search_query: {q}"])[0])
-        dim = q_vec.shape[0]
-        valid_syms: list[dict[str, Any]] = []
-        vecs: list[np.ndarray] = []
-        for sym in symbols:
-            arr = np.frombuffer(sym["embedding"], dtype=np.float32)
-            if arr.shape[0] == dim:
-                valid_syms.append(sym)
-                vecs.append(arr)
-        if not valid_syms:
-            return None, "none"
+        try:
+            q_vec = _normalize_vector(self.embed_fn([f"search_query: {q}"])[0])
+            dim = q_vec.shape[0]
+            valid_syms: list[dict[str, Any]] = []
+            vecs: list[np.ndarray] = []
+            for sym in symbols:
+                arr = np.frombuffer(sym["embedding"], dtype=np.float32)
+                if arr.shape[0] == dim and dim > 0:
+                    valid_syms.append(sym)
+                    vecs.append(arr)
+            if valid_syms:
+                scores = np.vstack(vecs) @ q_vec
+                best_idx = int(np.argmax(scores))
+                return valid_syms[best_idx], "semantic"
+        except Exception:
+            pass
 
-        scores = np.vstack(vecs) @ q_vec
-        best_idx = int(np.argmax(scores))
-        return valid_syms[best_idx], "semantic"
+        # Offline lexical token-overlap fallback when LM Studio embedder is unavailable
+        q_tokens = set(re.findall(r"[A-Za-z0-9_]+", q_low))
+        best_sym: dict[str, Any] | None = None
+        best_score = 0
+        for sym in symbols:
+            hay_tokens = set(
+                re.findall(
+                    r"[A-Za-z0-9_]+",
+                    f"{sym['qualname']} {sym['name']} {sym['signature']}".lower(),
+                )
+            )
+            overlap = len(q_tokens & hay_tokens)
+            if overlap > best_score:
+                best_score = overlap
+                best_sym = sym
+        if best_sym is not None:
+            return best_sym, "fuzzy_offline"
+        return None, "none"
 
     def _load_project_graph(
         self, project_id: int
@@ -1160,3 +1358,92 @@ class CodeGraphIndex:
             callers.values(),
             key=lambda s: (s["rel_path"], int(s["start_line"]), s["qualname"]),
         )
+
+    def subgraph(
+        self,
+        project: str | None = None,
+        symbol_query: str = "",
+        max_depth: int = 2,
+        direction: str = "both",
+        max_nodes: int = 40,
+    ) -> dict[str, Any]:
+        """Return a bounded node-link neighborhood subgraph for interactive Dashboard visualization."""
+        projects = self.list_projects()
+        if not projects:
+            return {"ok": False, "error": "No code graph projects indexed yet.", "nodes": [], "edges": []}
+
+        proj_name = (project or "").strip() or projects[0]["name"]
+        with self._connect() as conn:
+            proj_row = self._resolve_project_row(conn, proj_name)
+        if proj_row is None:
+            return {"ok": False, "error": f"Project '{proj_name}' not found.", "nodes": [], "edges": []}
+
+        pid = int(proj_row["id"])
+        nodes_by_id, fwd, rev = self._load_project_graph(pid)
+        if not nodes_by_id:
+            return {"ok": True, "project": proj_row["name"], "target": None, "nodes": [], "edges": []}
+
+        node_cap = max(4, min(80, int(max_nodes)))
+        target_info: dict[str, Any] | None = None
+        selected_ids: set[int] = set()
+        depth_map: dict[int, int] = {}
+
+        if symbol_query and symbol_query.strip():
+            blast = self.blast_radius(
+                symbol_query.strip(),
+                project=proj_row["name"],
+                max_depth=max(1, min(4, int(max_depth))),
+                direction=direction,
+            )
+            if blast.get("ok"):
+                target_info = blast["target"]
+                tid = int(target_info["id"])
+                selected_ids.add(tid)
+                depth_map[tid] = 0
+                for item in blast.get("impacted", []):
+                    if len(selected_ids) >= node_cap:
+                        break
+                    nid = int(item["id"])
+                    selected_ids.add(nid)
+                    depth_map[nid] = int(item.get("depth", 1))
+
+        if not selected_ids:
+            # Hub overview: rank symbols by total resolved degree
+            ranked = sorted(
+                nodes_by_id.keys(),
+                key=lambda nid: (len(rev.get(nid, [])) + len(fwd.get(nid, []))),
+                reverse=True,
+            )[:node_cap]
+            selected_ids = set(ranked)
+            if ranked:
+                target_info = self._public_symbol(nodes_by_id[ranked[0]])
+                depth_map[ranked[0]] = 0
+
+        ui_nodes: list[dict[str, Any]] = []
+        for nid in selected_ids:
+            if nid not in nodes_by_id:
+                continue
+            pub = self._public_symbol(nodes_by_id[nid])
+            pub["depth"] = depth_map.get(nid, 1)
+            pub["in_degree"] = len(rev.get(nid, []))
+            pub["out_degree"] = len(fwd.get(nid, []))
+            ui_nodes.append(pub)
+        ui_nodes.sort(key=lambda n: (n["depth"], -(n["in_degree"] + n["out_degree"]), n["qualname"]))
+
+        ui_edges: list[dict[str, Any]] = []
+        seen_e: set[tuple[int, int, str]] = set()
+        for src in selected_ids:
+            for dst, etype, weight in fwd.get(src, []):
+                if dst in selected_ids and (src, dst, etype) not in seen_e:
+                    seen_e.add((src, dst, etype))
+                    ui_edges.append(
+                        {"source": src, "target": dst, "type": etype, "weight": round(weight, 2)}
+                    )
+
+        return {
+            "ok": True,
+            "project": proj_row["name"],
+            "target": target_info,
+            "nodes": ui_nodes,
+            "edges": ui_edges,
+        }

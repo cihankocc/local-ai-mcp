@@ -29,9 +29,10 @@ __pycache__/
 build/
 dist/
 
-# Virtual environments & OS files
+# Virtual environments, UI build deps & OS files
 .venv/
 venv/
+ui/node_modules/
 .env
 .DS_Store
 Thumbs.db

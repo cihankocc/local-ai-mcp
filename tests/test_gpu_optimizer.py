@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -142,3 +143,19 @@ def test_gpu_optimizers_live_rtx4050(tmp_path: Path) -> None:
     assert abs(ext_res["best_params"][0] + 1.5) < 0.1
     assert abs(ext_res["best_params"][1] - 4.25) < 0.1
     assert abs(ext_res["best_params"][2] - 0.5) < 0.1
+
+
+def test_gpu_optimizer_blocks_unsafe_ast_expression() -> None:
+    unsafe_expr = "().__class__.__bases__[0].__subclasses__()"
+    with pytest.raises(ValueError):
+        gpu_optimizer._validate_objective_ast(unsafe_expr)
+
+    res = gpu_optimizer.run_meta_optimization(
+        algorithm="woa",
+        objective=unsafe_expr,
+        dim=2,
+        population=16,
+        iterations=2,
+    )
+    assert res["ok"] is False
+    assert "Disallowed" in (res.get("error") or "")

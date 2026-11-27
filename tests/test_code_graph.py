@@ -277,3 +277,58 @@ def test_tree_sitter_ast_ignores_comments_and_extracts_polyglot(tmp_path: Path) 
 
     b_kt = graph.blast_radius("drawFrame", project="ts_poly", direction="callers")
     assert any(item["name"] == "render" for item in b_kt["impacted"])
+
+
+def test_graph_incremental_sha_disambiguation_and_subgraph(tmp_path: Path) -> None:
+    repo = tmp_path / "disambig"
+    repo.mkdir()
+    (repo / "alpha.cpp").write_text(
+        "class CarPhysics {\n"
+        "public:\n"
+        "    void update() {}\n"
+        "    void step() { this->update(); }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (repo / "beta.cpp").write_text(
+        "class HudRenderer {\n"
+        "public:\n"
+        "    void update() {}\n"
+        "    void draw() { update(); }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (repo / "esp.ino").write_text(
+        "void pollHardware() {}\n"
+        "void loop() { pollHardware(); }\n",
+        encoding="utf-8",
+    )
+
+    graph = CodeGraphIndex(db_path=tmp_path / "disambig.sqlite", embed_fn=_symbol_embed)
+    r1 = graph.index_project(str(repo), project="dis")
+    assert r1["ok"] is True
+    assert r1["reparsed_files"] == 3
+    assert r1["parser_breakdown"]["tree_sitter"] == 3
+
+    # Repeat index with zero edits must short-circuit with reparsed_files == 0
+    r2 = graph.index_project(str(repo), project="dis")
+    assert r2["reparsed_files"] == 0
+    assert r2["cached_files"] == 3
+    assert r2["embedded_symbols"] == 0
+
+    # Methods inside classes must be classified as 'method'
+    syms = graph._load_symbols("dis")
+    by_q = {s["qualname"]: s for s in syms}
+    assert any(q.endswith("CarPhysics.update") and s["kind"] == "method" for q, s in by_q.items())
+
+    # HudRenderer.draw must NOT cross-link into CarPhysics.update
+    car_blast = graph.blast_radius("CarPhysics.update", project="dis", direction="callers")
+    callers = {c["qualname"] for c in car_blast["impacted"]}
+    assert any(c.endswith("CarPhysics.step") for c in callers)
+    assert not any(c.endswith("HudRenderer.draw") for c in callers)
+
+    # Subgraph returns bounded nodes + edges
+    sub = graph.subgraph(project="dis", symbol_query="CarPhysics.update", max_depth=2)
+    assert sub["ok"] is True
+    assert len(sub["nodes"]) >= 2
+    assert len(sub["edges"]) >= 1

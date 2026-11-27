@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import importlib.util
 import math
@@ -88,6 +89,21 @@ def _find_vcvars64() -> str | None:
     return None
 
 
+def detect_cuda_arch_code() -> str:
+    """Detect numeric CUDA compute architecture code (e.g. '89' for RTX 4050 Ada)."""
+    env_arch = os.environ.get("LOCAL_AI_CUDA_ARCH", "").strip().lower().replace("sm_", "")
+    if env_arch.isdigit():
+        return env_arch
+    try:
+        gpu = runtimes.get_gpu_status()
+        cap = str(gpu.get("compute_cap") or "").strip().replace(".", "")
+        if cap.isdigit():
+            return cap
+    except Exception:
+        pass
+    return "89"
+
+
 def build_cuda_kernel(force: bool = False) -> dict[str, Any]:
     """Compile warp_selection.cu into data/warp_selection.dll using nvcc and MSVC BuildTools."""
     if not CUDA_SRC_PATH.exists():
@@ -108,10 +124,11 @@ def build_cuda_kernel(force: bool = False) -> dict[str, Any]:
     if os.name == "nt" and not vcvars:
         return {"ok": False, "error": "Visual Studio vcvars64.bat not found."}
 
+    arch_code = detect_cuda_arch_code()
     CUDA_DLL_PATH.parent.mkdir(parents=True, exist_ok=True)
     nvcc_cmd = (
         f'"{nvcc}" --shared -allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH '
-        f'-O3 -gencode=arch=compute_89,code=sm_89 -o "{CUDA_DLL_PATH}" "{CUDA_SRC_PATH}"'
+        f'-O3 -gencode=arch=compute_{arch_code},code=sm_{arch_code} -o "{CUDA_DLL_PATH}" "{CUDA_SRC_PATH}"'
     )
     full_cmd = f'call "{vcvars}" >nul && {nvcc_cmd}' if vcvars else nvcc_cmd
 
@@ -389,6 +406,90 @@ def select_indices(
     return torch.from_numpy(sel_np).to(device=obj_tensor.device, dtype=torch.int64), "torch_fallback"
 
 
+_ALLOWED_TORCH_FUNCS = {
+    "sin",
+    "cos",
+    "exp",
+    "log",
+    "sqrt",
+    "abs",
+    "sum",
+    "mean",
+    "clamp",
+    "where",
+    "pow",
+    "maximum",
+    "minimum",
+}
+
+
+def _validate_objective_ast(expr: str) -> ast.Expression:
+    """Strictly validate custom math expressions to block arbitrary code/attribute injection."""
+    tree = ast.parse(expr, mode="eval")
+    allowed_nodes = (
+        ast.Expression,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.BoolOp,
+        ast.Compare,
+        ast.IfExp,
+        ast.Call,
+        ast.Name,
+        ast.Load,
+        ast.Constant,
+        ast.Subscript,
+        ast.Slice,
+        ast.Tuple,
+        ast.List,
+        ast.Attribute,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.FloorDiv,
+        ast.Mod,
+        ast.Pow,
+        ast.USub,
+        ast.UAdd,
+        ast.And,
+        ast.Or,
+        ast.Eq,
+        ast.NotEq,
+        ast.Lt,
+        ast.LtE,
+        ast.Gt,
+        ast.GtE,
+    )
+    allowed_funcs = set(_ALLOWED_TORCH_FUNCS)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed_nodes):
+            raise ValueError(f"Disallowed AST node in objective expression: {type(node).__name__}")
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("_"):
+                raise ValueError(f"Disallowed private/dunder attribute in objective: '{node.attr}'")
+            if not (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "torch"
+                and node.attr in _ALLOWED_TORCH_FUNCS
+            ):
+                raise ValueError(f"Disallowed attribute access in objective: '{node.attr}'")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id not in allowed_funcs:
+                    raise ValueError(f"Disallowed function call in objective: '{node.func.id}'")
+            elif isinstance(node.func, ast.Attribute):
+                if not (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "torch"
+                    and node.func.attr in _ALLOWED_TORCH_FUNCS
+                ):
+                    raise ValueError("Disallowed method call in objective expression.")
+            else:
+                raise ValueError("Disallowed callable target in objective expression.")
+    return tree
+
+
 def _build_objective_fn(
     objective: str,
     dim: int,
@@ -491,8 +592,12 @@ def _build_objective_fn(
         "mean": torch.mean,
         "clamp": torch.clamp,
         "where": torch.where,
+        "pow": torch.pow,
+        "maximum": torch.maximum,
+        "minimum": torch.minimum,
     }
-    compiled = compile(objective, "<gpu_objective>", "eval")
+    validated_tree = _validate_objective_ast(objective)
+    compiled = compile(validated_tree, "<gpu_objective>", "eval")
 
     def _expr_eval(X: Any) -> Any:
         local_ns = {"X": X}

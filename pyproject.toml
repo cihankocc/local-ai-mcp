@@ -4,14 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-ai-mcp"
-version = "0.1.0"
-description = "Antigravity MCP bridge for local embeddings (LM Studio), local LLMs (Ollama/LM Studio), and NeuroGraph-DQ."
+version = "0.2.0"
+description = "Antigravity MCP bridge for hybrid FTS5+vector RAG, Tree-sitter AST call graph, WSL GCC + RTX 4050 CUDA kernel verifier/autotuner, Q-memory, and MCP App dashboard."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "mcp>=2.0.0",
     "httpx>=0.27.0",
     "numpy>=1.26.0",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-language-pack>=0.7.0",
 ]
 
 [project.optional-dependencies]

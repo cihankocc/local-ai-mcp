@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import os
 import re
@@ -12,7 +13,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import config, runtimes
+from . import config, runtimes, ts_ast
 
 ALLOWED_EXTENSIONS = {
     ".py",
@@ -161,8 +162,151 @@ def _is_eligible_file(path: Path) -> bool:
     return path.name in ALLOWED_FILENAMES or path.suffix.lower() in ALLOWED_EXTENSIONS
 
 
+def _py_ast_spans(text: str, rel_path: str) -> list[tuple[int, int, str]]:
+    """Extract sorted leaf Python symbol spans `(start_line, end_line, header)` without importing code_graph."""
+    try:
+        tree = ast.parse(text, filename=rel_path)
+    except SyntaxError:
+        return []
+
+    spans: list[tuple[int, int, str]] = []
+
+    def _visit(node: ast.AST, prefix: str) -> None:
+        if isinstance(node, ast.ClassDef):
+            qual = f"{prefix}.{node.name}" if prefix else node.name
+            end_ln = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
+            child_fns = [
+                ch
+                for ch in node.body
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            ]
+            if not child_fns:
+                spans.append((int(node.lineno), end_ln, f"{rel_path} | class {qual}"))
+            else:
+                first_child_ln = min(int(ch.lineno) for ch in child_fns)
+                if first_child_ln > int(node.lineno):
+                    spans.append(
+                        (int(node.lineno), first_child_ln - 1, f"{rel_path} | class {qual}")
+                    )
+                for ch in node.body:
+                    _visit(ch, qual)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qual = f"{prefix}.{node.name}" if prefix else node.name
+            end_ln = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
+            args = [a.arg for a in node.args.args]
+            sig = f"def {node.name}({', '.join(args[:6])})"
+            spans.append((int(node.lineno), end_ln, f"{rel_path} | {qual} | {sig}"))
+
+    mod = Path(rel_path).with_suffix("").as_posix().replace("/", ".")
+    for stmt in tree.body:
+        _visit(stmt, mod)
+    spans.sort(key=lambda s: (s[0], s[1]))
+    return spans
+
+
+def _ts_ast_spans(text: str, rel_path: str, abs_path: str, ext: str) -> list[tuple[int, int, str]]:
+    """Extract sorted leaf Tree-sitter symbol spans `(start_line, end_line, header)`."""
+    res = ts_ast.extract_tree_sitter_symbols(text, rel_path, abs_path, ext)
+    if not res or not res[0]:
+        return []
+    syms = res[0]
+    spans: list[tuple[int, int, str]] = []
+    class_syms = [s for s in syms if s["kind"] == "class"]
+    leaf_syms = [s for s in syms if s["kind"] != "class"]
+
+    for cls in class_syms:
+        cs, ce = int(cls["start_line"]), int(cls["end_line"])
+        children = [s for s in leaf_syms if int(s["start_line"]) >= cs and int(s["end_line"]) <= ce]
+        if not children:
+            spans.append((cs, ce, f"{rel_path} | {cls['qualname']} | {cls['signature']}"))
+        else:
+            first_ch = min(int(c["start_line"]) for c in children)
+            if first_ch > cs:
+                spans.append((cs, first_ch - 1, f"{rel_path} | {cls['qualname']} | {cls['signature']}"))
+
+    for leaf in leaf_syms:
+        spans.append(
+            (
+                int(leaf["start_line"]),
+                int(leaf["end_line"]),
+                f"{rel_path} | {leaf['qualname']} | {leaf['signature']}",
+            )
+        )
+    spans.sort(key=lambda s: (s[0], s[1]))
+    return spans
+
+
+def chunk_file_content(
+    text: str,
+    rel_path: str,
+    abs_path: str,
+    lines_per_chunk: int = 45,
+    overlap: int = 10,
+    max_chars: int = 2000,
+) -> list[tuple[int, int, str, str]]:
+    """AST/Tree-sitter symbol-aware chunker with zero line loss and line-window fallback."""
+    if not text or not text.strip():
+        return []
+    lines = text.splitlines()
+    total = len(lines)
+    if total == 0:
+        return []
+
+    ext = Path(rel_path).suffix.lower()
+    spans: list[tuple[int, int, str]] = []
+    if ext == ".py":
+        spans = _py_ast_spans(text, rel_path)
+    elif ext in ts_ast._EXT_TO_LANG:
+        spans = _ts_ast_spans(text, rel_path, abs_path, ext)
+
+    if not spans:
+        return [(s, e, c, "") for s, e, c in chunk_text(text, lines_per_chunk, overlap, max_chars)]
+
+    # Keep concise single-screen files intact as one clean chunk while enriching header
+    if total <= 14 and len(text) <= max_chars:
+        return [(1, total, text, spans[0][2])]
+
+    # Merge/clamp intervals cleanly so no lines are duplicated or skipped
+    normalized: list[tuple[int, int, str]] = []
+    prev_end = 0
+    for raw_s, raw_e, hdr in spans:
+        s = max(prev_end + 1, min(total, int(raw_s)))
+        e = max(s, min(total, int(raw_e)))
+        if s <= prev_end:
+            continue
+        normalized.append((s, e, hdr))
+        prev_end = e
+
+    out: list[tuple[int, int, str, str]] = []
+
+    def _emit_slice(start_ln: int, end_ln: int, header: str, sym_max_lines: int) -> None:
+        sub_lines = lines[start_ln - 1 : end_ln]
+        sub_text = "\n".join(sub_lines)
+        if not sub_text.strip():
+            return
+        if len(sub_lines) <= sym_max_lines and len(sub_text) <= max_chars:
+            out.append((start_ln, end_ln, sub_text, header))
+            return
+        for sub_s, sub_e, sub_c in chunk_text(
+            sub_text, lines_per_chunk=lines_per_chunk, overlap=overlap, max_chars=max_chars
+        ):
+            out.append((start_ln + sub_s - 1, start_ln + sub_e - 1, sub_c, header))
+
+    cursor = 1
+    for s, e, hdr in normalized:
+        if cursor < s:
+            _emit_slice(cursor, s - 1, f"{rel_path} | context", lines_per_chunk)
+        _emit_slice(s, e, hdr, max(lines_per_chunk, 65))
+        cursor = e + 1
+
+    if cursor <= total:
+        _emit_slice(cursor, total, f"{rel_path} | tail", lines_per_chunk)
+
+    return out or [(s, e, c, "") for s, e, c in chunk_text(text, lines_per_chunk, overlap, max_chars)]
+
+
 class LocalRAGIndex:
-    """Incremental file chunker and cosine-similarity search index stored in SQLite."""
+    """Incremental AST-aware file chunker and WAL + cached hybrid BM25/vector index."""
 
     def __init__(
         self,
@@ -172,12 +316,16 @@ class LocalRAGIndex:
         self.db_path = Path(db_path) if db_path is not None else config.RAG_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.embed_fn = embed_fn or (lambda texts: runtimes.embed_texts(texts))
+        self._vec_cache: dict[str | None, tuple[tuple[int, float, int], np.ndarray, np.ndarray]] = {}
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         return conn
 
     def _init_schema(self) -> None:
@@ -228,13 +376,20 @@ class LocalRAGIndex:
                 CREATE TRIGGER IF NOT EXISTS trg_chunks_ad AFTER DELETE ON chunks BEGIN
                     DELETE FROM chunks_fts WHERE rowid = old.id;
                 END;
-                INSERT INTO chunks_fts(rowid, content, rel_path)
-                SELECT c.id, c.content, f.rel_path
-                FROM chunks c
-                JOIN files f ON c.file_id = f.id
-                WHERE c.id NOT IN (SELECT rowid FROM chunks_fts);
                 """
             )
+            c_cnt = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            f_cnt = int(conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0])
+            if c_cnt != f_cnt:
+                conn.execute(
+                    """
+                    INSERT INTO chunks_fts(rowid, content, rel_path)
+                    SELECT c.id, c.content, f.rel_path
+                    FROM chunks c
+                    JOIN files f ON c.file_id = f.id
+                    WHERE c.id NOT IN (SELECT rowid FROM chunks_fts)
+                    """
+                )
 
     def _collect_files(self, root: Path, max_files: int) -> tuple[list[Path], bool]:
         candidates: list[Path] = []
@@ -296,6 +451,59 @@ class LocalRAGIndex:
             ).fetchall()
             existing_by_rel = {r["rel_path"]: (int(r["id"]), r["sha256"]) for r in existing_rows}
 
+            pending_files: list[tuple[Path, str, float, str, tuple[int, str] | None, list[tuple[int, int, str, str]]]] = []
+            pending_texts: list[str] = []
+
+            def _flush_pending() -> int:
+                if not pending_files:
+                    return 0
+                raw_vecs = self.embed_fn(pending_texts)
+                norm_vecs = [_normalize_vector(v) for v in raw_vecs]
+                vec_cursor = 0
+                flushed = 0
+                for fpath, rel_path, mtime, sha256, prev, file_chunks in pending_files:
+                    n_ch = len(file_chunks)
+                    file_vecs = norm_vecs[vec_cursor : vec_cursor + n_ch]
+                    vec_cursor += n_ch
+                    if prev is not None:
+                        file_id = prev[0]
+                        conn.execute("DELETE FROM chunks WHERE file_id = ?", (file_id,))
+                        conn.execute(
+                            "UPDATE files SET abs_path = ?, mtime = ?, sha256 = ?, chunk_count = ? WHERE id = ?",
+                            (str(fpath), mtime, sha256, n_ch, file_id),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO files(collection_id, rel_path, abs_path, mtime, sha256, chunk_count)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (collection_id, rel_path, str(fpath), mtime, sha256, n_ch),
+                        )
+                        file_id = int(cur.lastrowid)
+
+                    conn.executemany(
+                        """
+                        INSERT INTO chunks(file_id, chunk_index, start_line, end_line, content, embedding)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                file_id,
+                                c_idx,
+                                start_ln,
+                                end_ln,
+                                chunk_str,
+                                file_vecs[c_idx].tobytes(),
+                            )
+                            for c_idx, (start_ln, end_ln, chunk_str, _hdr) in enumerate(file_chunks)
+                        ],
+                    )
+                    flushed += 1
+                pending_files.clear()
+                pending_texts.clear()
+                return flushed
+
             for fpath in candidates:
                 rel_path = fpath.relative_to(root).as_posix()
                 try:
@@ -321,50 +529,21 @@ class LocalRAGIndex:
                     continue
 
                 text = raw_bytes.decode("utf-8", errors="replace")
-                file_chunks = chunk_text(text)
+                file_chunks = chunk_file_content(text, rel_path, str(fpath))
                 if not file_chunks:
                     skipped_files += 1
                     continue
 
-                prefixed = [f"search_document: {chunk_str}" for _, _, chunk_str in file_chunks]
-                raw_vecs = self.embed_fn(prefixed)
-                norm_vecs = [_normalize_vector(v) for v in raw_vecs]
+                prefixed = [
+                    f"search_document: {hdr}\n{chunk_str}" if hdr else f"search_document: {chunk_str}"
+                    for _, _, chunk_str, hdr in file_chunks
+                ]
+                pending_files.append((fpath, rel_path, stat.st_mtime, sha256, prev, file_chunks))
+                pending_texts.extend(prefixed)
+                if len(pending_texts) >= 64:
+                    indexed_files += _flush_pending()
 
-                if prev is not None:
-                    file_id = prev[0]
-                    conn.execute("DELETE FROM chunks WHERE file_id = ?", (file_id,))
-                    conn.execute(
-                        "UPDATE files SET abs_path = ?, mtime = ?, sha256 = ?, chunk_count = ? WHERE id = ?",
-                        (str(fpath), stat.st_mtime, sha256, len(file_chunks), file_id),
-                    )
-                else:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO files(collection_id, rel_path, abs_path, mtime, sha256, chunk_count)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (collection_id, rel_path, str(fpath), stat.st_mtime, sha256, len(file_chunks)),
-                    )
-                    file_id = int(cur.lastrowid)
-
-                conn.executemany(
-                    """
-                    INSERT INTO chunks(file_id, chunk_index, start_line, end_line, content, embedding)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (
-                            file_id,
-                            c_idx,
-                            start_ln,
-                            end_ln,
-                            chunk_str,
-                            norm_vecs[c_idx].tobytes(),
-                        )
-                        for c_idx, (start_ln, end_ln, chunk_str) in enumerate(file_chunks)
-                    ],
-                )
-                indexed_files += 1
+            indexed_files += _flush_pending()
 
             if not truncated:
                 for rel_path, (file_id, _) in existing_by_rel.items():
@@ -382,6 +561,9 @@ class LocalRAGIndex:
                 (collection_id,),
             ).fetchone()
             total_chunks = int(total_chunks_row["cnt"]) if total_chunks_row else 0
+
+        if indexed_files or deleted_files:
+            self._vec_cache.clear()
 
         return {
             "ok": True,
@@ -500,59 +682,101 @@ class LocalRAGIndex:
                 fallback_note = f"Dense embedder unavailable ({exc}); served FTS5 BM25 results."
 
         if dense_ok:
-            sql = """
-                SELECT
-                    c.id AS chunk_id,
-                    c.start_line,
-                    c.end_line,
-                    c.content,
-                    c.embedding,
-                    f.abs_path,
-                    f.rel_path,
-                    col.name AS collection_name
+            dim = q_vec.shape[0]
+            sig_sql = """
+                SELECT COUNT(c.id) AS cnt, COALESCE(MAX(col.updated_at), 0.0) AS max_u, COALESCE(MAX(c.id), 0) AS max_id
                 FROM chunks c
                 JOIN files f ON c.file_id = f.id
                 JOIN collections col ON f.collection_id = col.id
             """
-            params: tuple[Any, ...] = ()
+            sig_params: tuple[Any, ...] = ()
             if col_clean:
-                sql += " WHERE col.name = ?"
-                params = (col_clean,)
+                sig_sql += " WHERE col.name = ?"
+                sig_params = (col_clean,)
 
             with self._connect() as conn:
-                rows = conn.execute(sql, params).fetchall()
+                sig_row = conn.execute(sig_sql, sig_params).fetchone()
+                total_rows = int(sig_row["cnt"]) if sig_row else 0
+                sig_key = (
+                    total_rows,
+                    float(sig_row["max_u"]) if sig_row else 0.0,
+                    int(sig_row["max_id"]) if sig_row else 0,
+                    dim,
+                )
 
-            dim = q_vec.shape[0]
-            valid_rows: list[sqlite3.Row] = []
-            valid_vecs: list[np.ndarray] = []
-            for row in rows:
-                vec = np.frombuffer(row["embedding"], dtype=np.float32)
-                if vec.shape[0] == dim:
-                    valid_rows.append(row)
-                    valid_vecs.append(vec)
+                cached = self._vec_cache.get(col_clean)
+                if cached is not None and cached[0] == sig_key:
+                    valid_ids, matrix = cached[1], cached[2]
+                else:
+                    vec_sql = """
+                        SELECT c.id AS chunk_id, c.embedding
+                        FROM chunks c
+                        JOIN files f ON c.file_id = f.id
+                        JOIN collections col ON f.collection_id = col.id
+                    """
+                    if col_clean:
+                        vec_sql += " WHERE col.name = ?"
+                    rows = conn.execute(vec_sql, sig_params).fetchall()
+                    ids_list: list[int] = []
+                    valid_vecs: list[np.ndarray] = []
+                    for row in rows:
+                        vec = np.frombuffer(row["embedding"], dtype=np.float32)
+                        if vec.shape[0] == dim:
+                            ids_list.append(int(row["chunk_id"]))
+                            valid_vecs.append(vec)
+                    if valid_vecs:
+                        valid_ids = np.asarray(ids_list, dtype=np.int64)
+                        matrix = np.vstack(valid_vecs)
+                    else:
+                        valid_ids = np.empty(0, dtype=np.int64)
+                        matrix = np.empty((0, dim), dtype=np.float32)
+                    self._vec_cache[col_clean] = (sig_key, valid_ids, matrix)
 
-            if valid_vecs:
-                matrix = np.vstack(valid_vecs)
-                scores = matrix @ q_vec
-                top_n = min(candidate_cap, len(valid_rows))
-                top_indices = np.argsort(scores)[::-1][:top_n]
-                for rank_idx, idx in enumerate(top_indices, 1):
-                    r = valid_rows[int(idx)]
-                    cid = int(r["chunk_id"])
-                    dense_rows_by_id[cid] = r
-                    dense_scores[cid] = float(scores[int(idx)])
-                    dense_ranks[cid] = rank_idx
-            elif requested_mode == "dense" and rows:
-                return {
-                    "ok": True,
-                    "query": query,
-                    "collection": collection,
-                    "mode": "dense",
-                    "count": 0,
-                    "hits": [],
-                    "note": f"No embeddings matched query dimension {dim}.",
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                }
+                if matrix.shape[0] > 0:
+                    scores = matrix @ q_vec
+                    top_n = min(candidate_cap, int(matrix.shape[0]))
+                    top_indices = np.argsort(scores)[::-1][:top_n]
+                    selected_pairs = [
+                        (int(valid_ids[int(idx)]), float(scores[int(idx)]))
+                        for idx in top_indices
+                    ]
+                    sel_ids = [cid for cid, _ in selected_pairs]
+                    placeholders = ",".join("?" for _ in sel_ids)
+                    detail_rows = conn.execute(
+                        f"""
+                        SELECT
+                            c.id AS chunk_id,
+                            c.start_line,
+                            c.end_line,
+                            c.content,
+                            f.abs_path,
+                            f.rel_path,
+                            col.name AS collection_name
+                        FROM chunks c
+                        JOIN files f ON c.file_id = f.id
+                        JOIN collections col ON f.collection_id = col.id
+                        WHERE c.id IN ({placeholders})
+                        """,
+                        tuple(sel_ids),
+                    ).fetchall()
+                    detail_by_id = {int(r["chunk_id"]): r for r in detail_rows}
+                    for rank_idx, (cid, sc) in enumerate(selected_pairs, 1):
+                        r = detail_by_id.get(cid)
+                        if r is not None:
+                            dense_rows_by_id[cid] = r
+                            dense_scores[cid] = sc
+                            dense_ranks[cid] = rank_idx
+                elif requested_mode == "dense" and total_rows > 0:
+                    return {
+                        "ok": True,
+                        "query": query,
+                        "collection": collection,
+                        "mode": "dense",
+                        "count": 0,
+                        "hits": [],
+                        "note": f"No embeddings matched query dimension {dim}.",
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    }
 
         # 3. Combine results via Reciprocal Rank Fusion (RRF) + exact-token boost
         all_ids = list(dict.fromkeys([*dense_rows_by_id.keys(), *bm25_rows_by_id.keys()]))
@@ -667,4 +891,6 @@ class LocalRAGIndex:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM collections WHERE name = ?", (collection.strip(),))
             deleted = cur.rowcount > 0
+        if deleted:
+            self._vec_cache.clear()
         return {"ok": True, "collection": collection, "deleted": deleted}

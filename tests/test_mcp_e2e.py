@@ -45,6 +45,9 @@ EXPECTED_TOOLS = {
     "git_diff_impact",
     "gpu_meta_optimize",
     "cpp_autotune",
+    "cuda_verify_kernel",
+    "cuda_autotune",
+    "local_ai_dashboard",
 }
 
 
@@ -283,7 +286,48 @@ async def _run_e2e_checks(temp_rag_db: Path, temp_brain_db: Path) -> None:
             assert consolidate_data["peak_vram_gb"] is not None
             assert consolidate_data["peak_vram_gb"] < 6.0
 
-            # 8. RAG collection deletion hygiene
+            # 8. CUDA Kernel Verifier + Dashboard MCP App Resource & Tools
+            cuda_src = (
+                "__global__ void vadd(const float* a, float* b, int n) {\n"
+                "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+                "    if (i < n) b[i] = a[i] + 1.0f;\n"
+                "}\n"
+            )
+            cuda_res = _extract_payload(
+                await session.call_tool(
+                    "cuda_verify_kernel",
+                    {"code": cuda_src, "block_size_hint": 256, "benchmark": False},
+                )
+            )
+            assert cuda_res["success"] is True, cuda_res
+            assert cuda_res["max_registers"] > 0
+
+            resources_res = await session.list_resources()
+            res_uris = {str(r.uri): r for r in resources_res.resources}
+            assert "ui://local-ai/dashboard.html" in res_uris
+            dash_res_meta = res_uris["ui://local-ai/dashboard.html"]
+            assert dash_res_meta.mime_type == "text/html;profile=mcp-app"
+
+            dash_read = await session.read_resource("ui://local-ai/dashboard.html")
+            html_blob = dash_read.contents[0].text
+            assert "<!doctype html>" in html_blob.lower()
+            assert "local ai lab" in html_blob.lower()
+
+            dash_data = _extract_payload(await session.call_tool("local_ai_dashboard", {}))
+            assert dash_data["ok"] is True
+            assert "status" in dash_data
+            assert len(dash_data["lab_runs"]) >= 1
+
+            sub_data = _extract_payload(
+                await session.call_tool(
+                    "app_get_graph_neighborhood",
+                    {"project": "self-src", "symbol_query": "_http_client", "max_depth": 2},
+                )
+            )
+            assert sub_data["ok"] is True
+            assert len(sub_data["nodes"]) >= 2
+
+            # 9. RAG collection deletion hygiene
             del_col = _extract_payload(
                 await session.call_tool("rag_delete_collection", {"collection": "self-src"})
             )

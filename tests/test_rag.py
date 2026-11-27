@@ -163,3 +163,40 @@ def test_rag_indexes_kotlin_shader_dart_ino_extensions(tmp_path: Path) -> None:
     search_res = index.search("cosine", collection="mix", top_k=5)
     found_paths = {hit["rel_path"] for hit in search_res["hits"]}
     assert "Renderer.kt" in found_paths or "world.mat" in found_paths
+
+
+def test_rag_wal_ast_chunking_and_cached_dense_consistency(tmp_path: Path) -> None:
+    proj = tmp_path / "ast_proj"
+    proj.mkdir()
+    mod = proj / "engine.py"
+    mod.write_text(
+        "# Module header\n\n"
+        + "def alpha_cosine():\n"
+        + "".join(f"    x_{i} = {i}  # cosine\n" for i in range(18))
+        + "    return x_0\n\n"
+        + "def beta_socket():\n"
+        + "".join(f"    y_{i} = {i}  # socket\n" for i in range(18))
+        + "    return y_0\n",
+        encoding="utf-8",
+    )
+
+    index = LocalRAGIndex(db_path=tmp_path / "wal_rag.sqlite", embed_fn=_keyword_embed)
+    wal_mode = index._connect().execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(wal_mode).lower() == "wal"
+
+    res = index.index_directory(str(proj), collection="astcol")
+    assert res["ok"] is True
+    assert res["total_chunks"] >= 2
+
+    # Warm dense cache and verify cached search returns identical top file
+    r1 = index.search("socket", collection="astcol", top_k=2, mode="dense")
+    r2 = index.search("socket", collection="astcol", top_k=2, mode="dense")
+    assert r1["count"] >= 1 and r2["count"] == r1["count"]
+    assert "def beta_socket" in r2["hits"][0]["snippet"]
+
+    # Update file -> cache must invalidate and return new token
+    mod.write_text("def updated_mutex():\n    # mutex\n    return 1\n", encoding="utf-8")
+    index.index_directory(str(proj), collection="astcol")
+    r3 = index.search("mutex", collection="astcol", top_k=2, mode="dense")
+    assert r3["count"] >= 1
+    assert "updated_mutex" in r3["hits"][0]["snippet"]

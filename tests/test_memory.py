@@ -104,3 +104,32 @@ def test_memory_record_dedup_links_recall_and_q_feedback(tmp_path: Path) -> None
     st = mem.stats()
     assert st["total_episodes"] == 3
     assert st["total_links"] >= 1
+
+
+def test_memory_offline_fts5_fallback_and_lab_runs(tmp_path: Path) -> None:
+    def offline_embed(_texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("LM Studio offline")
+
+    mem = EpisodicMemory(db_path=tmp_path / "offline_brain.sqlite", embed_fn=offline_embed)
+    rec = mem.record(
+        title="CUDA spill threshold guard",
+        problem="ptxas reports register spills on sm_89",
+        solution="Reduce block_size to 128 or unroll factor",
+        kind="optimization",
+        project="cuda-lab",
+    )
+    assert rec["ok"] is True
+    assert rec["offline_mode"] is True
+
+    recalled = mem.recall("ptxas register spills sm_89", project="cuda-lab", top_k=3)
+    assert recalled["ok"] is True
+    assert recalled["mode"] == "bm25_offline"
+    assert recalled["count"] == 1
+    assert recalled["episodes"][0]["id"] == rec["episode_id"]
+
+    run_id = mem.record_lab_run("cuda_verify_kernel", "cuda", True, {"registers": 24, "median_us": 12.5})
+    assert run_id >= 1
+    runs = mem.list_lab_runs(limit=5)
+    assert len(runs) == 1
+    assert runs[0]["tool"] == "cuda_verify_kernel"
+    assert runs[0]["summary"]["registers"] == 24
