@@ -355,3 +355,14 @@ def test_import_aware_cross_file_disambiguation(tmp_path: Path) -> None:
 
     blast_a = graph.blast_radius("mod_a.update", project="imp", direction="callers")
     assert not any(c["name"] == "run_caller" for c in blast_a["impacted"])
+
+    # max_results caps returned items while preserving full impacted_count
+    (repo / "caller2.py").write_text(
+        "from mod_b import update\n\ndef run_caller2():\n    return update()\n",
+        encoding="utf-8",
+    )
+    graph.index_project(str(repo), project="imp")
+    capped = graph.blast_radius("mod_b.update", project="imp", direction="callers", max_results=1)
+    assert capped["impacted_count"] >= 2
+    assert len(capped["impacted"]) == 1
+    assert capped.get("truncated") is True

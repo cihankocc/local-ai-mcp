@@ -35,6 +35,37 @@ def _compact_symbol(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _compact_rag_hit(hit: dict[str, Any], snippet_cap: int) -> dict[str, Any]:
+    raw_snippet = str(hit.get("snippet") or "")
+    snippet = (
+        raw_snippet[:snippet_cap].rstrip() + "..."
+        if snippet_cap > 0 and len(raw_snippet) > snippet_cap
+        else raw_snippet
+    )
+    return {
+        "rel_path": hit.get("rel_path"),
+        "start_line": hit.get("start_line"),
+        "end_line": hit.get("end_line"),
+        "score": hit.get("score"),
+        "snippet": snippet,
+    }
+
+
+def _compact_episode(ep: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": ep.get("id"),
+        "kind": ep.get("kind"),
+        "title": ep.get("title"),
+        "q_value": ep.get("q_value"),
+        "score": ep.get("score"),
+        "solution": ep.get("solution"),
+    }
+    rc = str(ep.get("root_cause") or "")
+    if rc:
+        out["root_cause"] = rc[:240].rstrip() + "..." if len(rc) > 240 else rc
+    return out
+
+
 def build_context_pack(
     rag_index: LocalRAGIndex,
     code_graph: CodeGraphIndex,
@@ -45,9 +76,9 @@ def build_context_pack(
     repo_path: str | None = None,
     symbol_query: str | None = None,
     top_k_rag: int = 4,
-    top_k_memory: int = 3,
+    top_k_memory: int = 2,
     max_depth: int = 2,
-    max_chars_per_snippet: int = 600,
+    max_chars_per_snippet: int = 400,
 ) -> dict[str, Any]:
     """Retrieve RAG snippets, code graph blast radius, and Q-memory episodes in one call."""
     if not query or not query.strip():
@@ -86,15 +117,16 @@ def build_context_pack(
     rag_hits: list[dict[str, Any]] = []
     col_target = (collection or project or "").strip() or None
     try:
-        rag_res = rag_index.search(q_clean, collection=col_target, top_k=max(1, int(top_k_rag)))
+        rag_res = rag_index.search(
+            q_clean,
+            collection=col_target,
+            top_k=max(1, int(top_k_rag)),
+            max_chars=snippet_cap,
+        )
         if col_target and rag_res.get("count", 0) == 0:
             notes.append(f"RAG collection '{col_target}' had 0 matching hits.")
         for hit in rag_res.get("hits", []):
-            item = dict(hit)
-            raw_snippet = str(item.get("snippet", ""))
-            if len(raw_snippet) > snippet_cap:
-                item["snippet"] = raw_snippet[:snippet_cap].rstrip() + "..."
-            rag_hits.append(item)
+            rag_hits.append(_compact_rag_hit(hit, snippet_cap))
     except Exception as exc:
         notes.append(f"RAG lookup skipped: {exc}")
 
@@ -134,7 +166,7 @@ def build_context_pack(
             mem_res = memory.recall(q_clean, project=None, top_k=max(1, int(top_k_memory)))
             if mem_res.get("count", 0) > 0:
                 notes.append(f"Memory had 0 hits for project '{project}'; included global episodes.")
-        memory_episodes = mem_res.get("episodes", [])
+        memory_episodes = [_compact_episode(ep) for ep in mem_res.get("episodes", [])]
     except Exception as exc:
         notes.append(f"Memory recall skipped: {exc}")
 
@@ -430,6 +462,10 @@ def analyze_git_diff_impact(
     else:
         risk_level = "medium"
 
+    impacted_callers_total = len(impacted_callers)
+    if impacted_callers_total > 25:
+        impacted_callers = impacted_callers[:25]
+
     memory_episodes: list[dict[str, Any]] = []
     if include_memory:
         stems = [Path(f).stem for f in changed_files[:6]]
@@ -440,11 +476,11 @@ def analyze_git_diff_impact(
         if mem_query:
             try:
                 mem_res = memory.recall(mem_query, project=None, top_k=3)
-                memory_episodes = mem_res.get("episodes", [])
+                memory_episodes = [_compact_episode(ep) for ep in mem_res.get("episodes", [])]
             except Exception as exc:
                 notes.append(f"Memory recall skipped: {exc}")
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "repo_path": str(root),
         "project": proj_name,
@@ -461,3 +497,6 @@ def analyze_git_diff_impact(
         "notes": notes,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+    if impacted_callers_total > 25:
+        out["impacted_callers_total"] = impacted_callers_total
+    return out

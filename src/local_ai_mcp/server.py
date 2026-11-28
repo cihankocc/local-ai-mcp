@@ -115,11 +115,18 @@ def rag_index_directory(
 def rag_search(
     query: str,
     collection: str | None = None,
-    top_k: int = 6,
+    top_k: int = 5,
     mode: str = "hybrid",
+    max_chars: int = 700,
 ) -> dict[str, Any]:
     """Search indexed local files using SQLite FTS5 BM25 + nomic-embed hybrid RRF."""
-    return _get_rag().search(query=query, collection=collection, top_k=top_k, mode=mode)
+    return _get_rag().search(
+        query=query,
+        collection=collection,
+        top_k=top_k,
+        mode=mode,
+        max_chars=max_chars,
+    )
 
 
 @mcp.tool(annotations=_RO)
@@ -271,8 +278,9 @@ def code_graph_index(
 def code_graph_blast_radius(
     symbol_query: str,
     project: str | None = None,
-    max_depth: int = 4,
+    max_depth: int = 3,
     direction: str = "callers",
+    max_results: int = 25,
 ) -> dict[str, Any]:
     """Run Dijkstra impact analysis to find callers/callees affected by changing a symbol."""
     return _get_graph().blast_radius(
@@ -280,6 +288,7 @@ def code_graph_blast_radius(
         project=project,
         max_depth=max_depth,
         direction=direction,
+        max_results=max_results,
     )
 
 
@@ -324,7 +333,7 @@ def memory_recall(
     query: str,
     kind: str | None = None,
     project: str | None = None,
-    top_k: int = 5,
+    top_k: int = 3,
 ) -> dict[str, Any]:
     """Recall past engineering episodes ranked by semantic/BM25 similarity, Q-value, and recency."""
     return _get_memory().recall(
@@ -374,9 +383,9 @@ def context_pack(
     repo_path: str | None = None,
     symbol_query: str | None = None,
     top_k_rag: int = 4,
-    top_k_memory: int = 3,
+    top_k_memory: int = 2,
     max_depth: int = 2,
-    max_chars_per_snippet: int = 600,
+    max_chars_per_snippet: int = 400,
 ) -> dict[str, Any]:
     """Bundle local RAG snippets, AST code graph impact, and Q-memory episodes in one call."""
     return workflow.build_context_pack(
@@ -619,16 +628,19 @@ def local_ai_dashboard(
     rag_idx = _get_rag()
     projects = graph.list_projects()
     active_proj = (project or "").strip() or (projects[0]["name"] if projects else None)
+    active_tab = (tab or "overview").strip() or "overview"
+    sym_q = (symbol_query or "").strip()
     subgraph = (
-        graph.subgraph(project=active_proj, symbol_query=(symbol_query or "").strip(), max_depth=2)
-        if active_proj
-        else {"ok": False, "nodes": [], "edges": []}
+        graph.subgraph(project=active_proj, symbol_query=sym_q, max_depth=2, max_nodes=24)
+        if active_proj and (active_tab == "graph" or bool(sym_q))
+        else None
     )
+    episodes = mem.list_episodes(limit=12).get("episodes", []) if active_tab == "rag_memory" else []
     return {
         "ok": True,
-        "tab": tab or "overview",
+        "tab": active_tab,
         "project": active_proj,
-        "symbol_query": symbol_query or "",
+        "symbol_query": sym_q,
         "query": query or "",
         "status": {
             "gpu": runtimes.get_gpu_status(),
@@ -642,8 +654,8 @@ def local_ai_dashboard(
             "two_stage_sandbox": neurograph.get_neurograph_status().get("two_stage_sandbox"),
         },
         "subgraph": subgraph,
-        "episodes": mem.list_episodes(limit=20).get("episodes", []),
-        "lab_runs": mem.list_lab_runs(limit=15),
+        "episodes": episodes,
+        "lab_runs": mem.list_lab_runs(limit=8),
     }
 
 

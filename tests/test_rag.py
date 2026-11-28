@@ -200,3 +200,11 @@ def test_rag_wal_ast_chunking_and_cached_dense_consistency(tmp_path: Path) -> No
     r3 = index.search("mutex", collection="astcol", top_k=2, mode="dense")
     assert r3["count"] >= 1
     assert "updated_mutex" in r3["hits"][0]["snippet"]
+
+    # max_chars truncates long snippets cleanly
+    mod.write_text("def long_mutex():\n    # mutex\n    return '" + ("x" * 200) + "'\n", encoding="utf-8")
+    index.index_directory(str(proj), collection="astcol")
+    r4 = index.search("mutex", collection="astcol", top_k=1, mode="dense", max_chars=50)
+    assert r4["count"] == 1
+    assert len(r4["hits"][0]["snippet"]) <= 53
+    assert r4["hits"][0]["snippet"].endswith("...")

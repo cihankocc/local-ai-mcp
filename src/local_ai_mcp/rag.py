@@ -614,6 +614,7 @@ class LocalRAGIndex:
         top_k: int = 6,
         mode: str = "hybrid",
         rrf_k: int = 60,
+        max_chars: int = 700,
     ) -> dict[str, Any]:
         """Search indexed chunks via SQLite FTS5 BM25 + dense vector RRF fusion."""
         t0 = time.perf_counter()
@@ -831,25 +832,36 @@ class LocalRAGIndex:
             scored_items.append((final_score, cid))
 
         scored_items.sort(key=lambda item: item[0], reverse=True)
+        cap = max(0, int(max_chars))
         hits = []
         for final_score, cid in scored_items[:k]:
             r = dense_rows_by_id.get(cid) or bm25_rows_by_id[cid]
-            d_score = dense_scores.get(cid)
-            hits.append(
-                {
-                    "score": round(float(final_score), 5 if effective_mode != "dense" else 4),
-                    "dense_score": round(float(d_score), 4) if d_score is not None else None,
-                    "dense_rank": dense_ranks.get(cid),
-                    "bm25_rank": bm25_ranks.get(cid),
-                    "retrieval_mode": effective_mode,
-                    "collection": r["collection_name"],
-                    "abs_path": r["abs_path"],
-                    "rel_path": r["rel_path"],
-                    "start_line": int(r["start_line"]),
-                    "end_line": int(r["end_line"]),
-                    "snippet": r["content"],
-                }
+            raw_snippet = str(r["content"] or "")
+            snippet = (
+                raw_snippet[:cap].rstrip() + "..."
+                if cap > 0 and len(raw_snippet) > cap
+                else raw_snippet
             )
+            hit_item: dict[str, Any] = {
+                "score": round(float(final_score), 5 if effective_mode != "dense" else 4),
+                "retrieval_mode": effective_mode,
+                "collection": r["collection_name"],
+                "abs_path": r["abs_path"],
+                "rel_path": r["rel_path"],
+                "start_line": int(r["start_line"]),
+                "end_line": int(r["end_line"]),
+                "snippet": snippet,
+            }
+            d_score = dense_scores.get(cid)
+            if d_score is not None:
+                hit_item["dense_score"] = round(float(d_score), 4)
+            d_rank = dense_ranks.get(cid)
+            if d_rank is not None:
+                hit_item["dense_rank"] = d_rank
+            b_rank = bm25_ranks.get(cid)
+            if b_rank is not None:
+                hit_item["bm25_rank"] = b_rank
+            hits.append(hit_item)
 
         res_dict: dict[str, Any] = {
             "ok": True,

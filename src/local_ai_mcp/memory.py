@@ -371,6 +371,8 @@ class EpisodicMemory:
                         cos = 1.0 / (1.0 + 0.25 * float(b_rank))
                     else:
                         continue
+                    if cos < 0.20 and b_rank is None:
+                        continue
                     bm25_bonus = (0.06 / (1.0 + float(b_rank))) if b_rank is not None else 0.0
                     score = 0.65 * cos + 0.25 * q_sig + 0.10 * recency + bm25_bonus
                 else:
@@ -413,26 +415,28 @@ class EpisodicMemory:
                     }
                     for lr in linked_rows
                 ]
-                episodes_out.append(
-                    {
-                        "id": ep_id,
-                        "score": round(score, 4),
-                        "cosine": round(cos, 4),
-                        "bm25_rank": bm25_ranks.get(ep_id),
-                        "q_value": round(float(row["q_value"]), 4),
-                        "kind": row["kind"],
-                        "title": row["title"],
-                        "problem": row["problem"],
-                        "root_cause": row["root_cause"],
-                        "solution": row["solution"],
-                        "project": row["project"],
-                        "tags": json.loads(row["tags_json"]),
-                        "hits": int(row["hits"]) + 1,
-                        "successes": int(row["successes"]),
-                        "failures": int(row["failures"]),
-                        "linked_episodes": linked,
-                    }
-                )
+                ep_item: dict[str, Any] = {
+                    "id": ep_id,
+                    "score": round(score, 4),
+                    "cosine": round(cos, 4),
+                    "q_value": round(float(row["q_value"]), 4),
+                    "kind": row["kind"],
+                    "title": row["title"],
+                    "problem": row["problem"],
+                    "solution": row["solution"],
+                    "project": row["project"],
+                    "tags": json.loads(row["tags_json"]),
+                    "hits": int(row["hits"]) + 1,
+                    "successes": int(row["successes"]),
+                    "failures": int(row["failures"]),
+                    "linked_episodes": linked,
+                }
+                b_rank_val = bm25_ranks.get(ep_id)
+                if b_rank_val is not None:
+                    ep_item["bm25_rank"] = b_rank_val
+                if row["root_cause"]:
+                    ep_item["root_cause"] = row["root_cause"]
+                episodes_out.append(ep_item)
 
         res: dict[str, Any] = {
             "ok": True,

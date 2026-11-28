@@ -748,6 +748,8 @@ class CodeGraphIndex:
 
     @staticmethod
     def _public_symbol(sym: dict[str, Any]) -> dict[str, Any]:
+        raw_sig = str(sym.get("signature") or "")
+        sig = raw_sig[:120].rstrip() + "..." if len(raw_sig) > 120 else raw_sig
         return {
             "id": int(sym["id"]),
             "project": sym["project_name"],
@@ -758,8 +760,33 @@ class CodeGraphIndex:
             "abs_path": sym["abs_path"],
             "start_line": int(sym["start_line"]),
             "end_line": int(sym["end_line"]),
-            "signature": sym["signature"],
+            "signature": sig,
         }
+
+    @staticmethod
+    def _compact_blast_item(
+        sym: dict[str, Any],
+        depth: int,
+        cost: float,
+        path_quals: list[str],
+    ) -> dict[str, Any]:
+        raw_sig = str(sym.get("signature") or "")
+        sig = raw_sig[:120].rstrip() + "..." if len(raw_sig) > 120 else raw_sig
+        item: dict[str, Any] = {
+            "id": int(sym["id"]),
+            "qualname": sym["qualname"],
+            "name": sym["name"],
+            "kind": sym["kind"],
+            "rel_path": sym["rel_path"],
+            "start_line": int(sym["start_line"]),
+            "end_line": int(sym["end_line"]),
+            "signature": sig,
+            "depth": int(depth),
+            "cost": round(float(cost), 3),
+        }
+        if int(depth) > 1:
+            item["path"] = path_quals
+        return item
 
     @staticmethod
     def _symbol_row_by_id(conn: sqlite3.Connection, sid: int) -> dict[str, Any] | None:
@@ -961,6 +988,7 @@ class CodeGraphIndex:
         project: str | None = None,
         max_depth: int = 4,
         direction: str = "callers",
+        max_results: int = 25,
     ) -> dict[str, Any]:
         """Compute Dijkstra shortest-cost impact radius around a symbol."""
         target, match_mode = self._resolve_symbol(symbol_query, project)
@@ -977,6 +1005,7 @@ class CodeGraphIndex:
         rev = bundle["rev"]
         target_id = int(target["id"])
         max_depth = max(1, int(max_depth))
+        limit = max(1, int(max_results))
 
         csr_key = "csr_rev" if dir_norm == "callers" else ("csr_fwd" if dir_norm == "callees" else "csr_both")
         rp, ci, wt, _ = bundle[csr_key]
@@ -1010,23 +1039,29 @@ class CodeGraphIndex:
                 chain.reverse()
                 raw_hits.append((float(cost), int(depth), nodes[nid]["qualname"], nid, chain))
             raw_hits.sort(key=lambda h: (h[0], h[1], h[2]))
-            impacted = []
-            for cost, depth, _, nid, path in raw_hits:
-                info = self._public_symbol(nodes[nid])
-                info["depth"] = depth
-                info["cost"] = round(cost, 3)
-                info["path"] = [nodes[pid]["qualname"] for pid in path]
-                impacted.append(info)
-            return {
+            total_impacted = len(raw_hits)
+            impacted = [
+                self._compact_blast_item(
+                    nodes[nid],
+                    depth,
+                    cost,
+                    [nodes[pid]["qualname"] for pid in path],
+                )
+                for cost, depth, _, nid, path in raw_hits[:limit]
+            ]
+            out: dict[str, Any] = {
                 "ok": True,
                 "project": target["project_name"],
                 "direction": dir_norm,
                 "match_mode": match_mode,
                 "max_depth": max_depth,
                 "target": self._public_symbol(target),
-                "impacted_count": len(impacted),
+                "impacted_count": total_impacted,
                 "impacted": impacted,
             }
+            if total_impacted > limit:
+                out["truncated"] = True
+            return out
 
         def _neighbors(nid: int) -> list[tuple[int, str, float]]:
             if dir_norm == "callers":
@@ -1055,26 +1090,33 @@ class CodeGraphIndex:
                     discovered[nxt] = (new_cost, depth + 1, new_path)
                     heapq.heappush(heap, (new_cost, depth + 1, nxt, new_path))
 
-        impacted = []
-        for nid, (cost, depth, path) in sorted(
+        sorted_hits = sorted(
             discovered.items(), key=lambda kv: (kv[1][0], kv[1][1], nodes[kv[0]]["qualname"])
-        ):
-            info = self._public_symbol(nodes[nid])
-            info["depth"] = depth
-            info["cost"] = round(cost, 3)
-            info["path"] = [nodes[pid]["qualname"] for pid in path]
-            impacted.append(info)
+        )
+        total_impacted = len(sorted_hits)
+        impacted = [
+            self._compact_blast_item(
+                nodes[nid],
+                depth,
+                cost,
+                [nodes[pid]["qualname"] for pid in path],
+            )
+            for nid, (cost, depth, path) in sorted_hits[:limit]
+        ]
 
-        return {
+        out = {
             "ok": True,
             "project": target["project_name"],
             "direction": dir_norm,
             "match_mode": match_mode,
             "max_depth": max_depth,
             "target": self._public_symbol(target),
-            "impacted_count": len(impacted),
+            "impacted_count": total_impacted,
             "impacted": impacted,
         }
+        if total_impacted > limit:
+            out["truncated"] = True
+        return out
 
     def shortest_path(
         self,

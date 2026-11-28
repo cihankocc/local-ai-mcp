@@ -758,6 +758,16 @@ def autotune_cuda_kernel(
         bench = res.get("benchmark") or {}
         passed = bool(res.get("success")) and bench.get("median_us") is not None
         median_us = round(float(bench["median_us"]), 3) if passed else None
+        raw_reason = (
+            None
+            if passed
+            else str(res.get("verify_output") or res.get("compiler_output") or res.get("error") or "Verification failed")
+        )
+        capped_reason = (
+            raw_reason[:240].rstrip() + "..."
+            if raw_reason is not None and len(raw_reason) > 240
+            else raw_reason
+        )
         trial = {
             "trial": len(trials) + 1,
             "phase": phase,
@@ -768,9 +778,7 @@ def autotune_cuda_kernel(
             "max_registers": int(res.get("max_registers", 0)),
             "total_spill_bytes": int(res.get("total_spill_bytes", 0)),
             "min_occupancy_pct": float(res.get("min_occupancy_pct", 0.0)),
-            "reason": None
-            if passed
-            else (res.get("verify_output") or res.get("compiler_output") or res.get("error") or "Verification failed"),
+            "reason": capped_reason,
         }
         evaluated[idx_tup] = trial
         if idx_tup in unvisited:

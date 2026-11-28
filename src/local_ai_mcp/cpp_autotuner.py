@@ -115,6 +115,16 @@ def autotune_cpp_kernel(
         bench = s2.get("benchmark") or {}
         passed = bool(res.get("success")) and bench.get("median_us") is not None
         median_us = round(float(bench["median_us"]), 3) if passed else None
+        raw_reason = (
+            None
+            if passed
+            else str(s1.get("report") or res.get("sanitizer_report") or res.get("compiler_stderr") or "Verification failed")
+        )
+        capped_reason = (
+            raw_reason[:240].rstrip() + "..."
+            if raw_reason is not None and len(raw_reason) > 240
+            else raw_reason
+        )
         trial = {
             "trial": len(trials) + 1,
             "phase": phase,
@@ -125,9 +135,7 @@ def autotune_cpp_kernel(
             "iqr_pct": bench.get("iqr_pct") if passed else None,
             "vec_loops": int(s2.get("vec_loops", 0)) if s2 else 0,
             "packed_simd_insns": int(s2.get("packed_simd_insns", 0)) if s2 else 0,
-            "reason": None
-            if passed
-            else (s1.get("report") or res.get("sanitizer_report") or res.get("compiler_stderr") or "Verification failed"),
+            "reason": capped_reason,
         }
         evaluated[idx_tup] = trial
         if idx_tup in unvisited:

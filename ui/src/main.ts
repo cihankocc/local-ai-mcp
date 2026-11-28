@@ -698,6 +698,11 @@ function render(): void {
     btn.onclick = () => {
       state.tab = btn.dataset.tab as TabKey;
       render();
+      if (state.tab === 'graph' && !(state.subgraph?.nodes?.length) && state.project) {
+        void fetchSubgraph();
+      } else if (state.tab === 'rag_memory' && state.episodes.length === 0) {
+        void runMemorySearch();
+      }
     };
   });
   const refreshBtn = document.getElementById('btn-refresh');

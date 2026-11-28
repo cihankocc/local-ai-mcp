@@ -316,7 +316,18 @@ async def _run_e2e_checks(temp_rag_db: Path, temp_brain_db: Path) -> None:
             dash_data = _extract_payload(await session.call_tool("local_ai_dashboard", {}))
             assert dash_data["ok"] is True
             assert "status" in dash_data
+            assert dash_data["subgraph"] is None
             assert len(dash_data["lab_runs"]) >= 1
+
+            dash_graph = _extract_payload(
+                await session.call_tool(
+                    "local_ai_dashboard",
+                    {"tab": "graph", "project": "self-src", "symbol_query": "_http_client"},
+                )
+            )
+            assert dash_graph["ok"] is True
+            assert dash_graph["subgraph"] is not None
+            assert len(dash_graph["subgraph"]["nodes"]) >= 2
 
             sub_data = _extract_payload(
                 await session.call_tool(
