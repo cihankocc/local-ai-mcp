@@ -134,7 +134,7 @@ else
 fi
 """
     try:
-        proc = _run_wsl_script(probe_script, timeout_s=25.0)
+        proc = _run_wsl_script(probe_script, timeout_s=60.0)
     except Exception as exc:
         status = {
             "available": False,
@@ -146,7 +146,6 @@ fi
             "python3_supported": False,
             "error": str(exc),
         }
-        _TOOLCHAIN_CACHE = status
         return dict(status)
 
     stdout = proc.stdout.decode("utf-8", errors="replace")
@@ -179,7 +178,8 @@ fi
         "python3_supported": py3_ok,
         "error": None if (gcc_ver and gxx_ver) else (proc.stderr.decode("utf-8", errors="replace").strip() or "GCC not found in WSL"),
     }
-    _TOOLCHAIN_CACHE = status
+    if status["available"]:
+        _TOOLCHAIN_CACHE = status
     return dict(status)
 
 

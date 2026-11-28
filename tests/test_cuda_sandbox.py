@@ -191,3 +191,18 @@ def test_cuda_verify_and_autotune_live_rtx4050() -> None:
     assert tuned["best_params"]["SAFE_MODE"] == 1
     assert tuned["best_registers"] > 0
     assert tuned["best_median_us"] > 0.0
+
+    # Benchmark compile failure must surface actual compiler error, not a swallowed stub
+    bad_bench_harness = CUDA_HARNESS.replace(
+        "cudaEvent_t start, stop;",
+        "cudaEvent_t start, stop; undeclared_bench_symbol_xyz();",
+    )
+    bad_bench = cuda_sandbox.verify_cuda_kernel(
+        code=CUDA_TEMPLATE,
+        harness_code=bad_bench_harness,
+        extra_defines={"BLOCK_SIZE": 128, "SAFE_MODE": 1},
+        benchmark=True,
+        bench_repeats=3,
+    )
+    bench_errs = " ".join((bad_bench.get("benchmark") or {}).get("errors") or [])
+    assert "undeclared_bench_symbol_xyz" in bench_errs

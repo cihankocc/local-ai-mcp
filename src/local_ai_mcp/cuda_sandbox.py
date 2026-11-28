@@ -402,7 +402,11 @@ def _compile_cuda_candidate_into_dir(
                     if b_kernels:
                         ptxas_kernels = b_kernels
                 else:
-                    bench_build_error = "Benchmark build failed."
+                    b_log = f"{b_comp.stdout or ''}\n{b_comp.stderr or ''}".strip()
+                    tail = "\n".join(b_log.splitlines()[-8:])[:600]
+                    bench_build_error = (
+                        f"Benchmark build failed: {tail}" if tail else "Benchmark build failed."
+                    )
             except subprocess.TimeoutExpired:
                 bench_build_error = "Benchmark build timed out."
         else:
@@ -494,18 +498,19 @@ def _run_compiled_cuda_candidate(
         if bench_exe is None:
             bench_info = {"repeats": 0, "median_us": None, "errors": [comp.get("bench_build_error") or "Benchmark build failed."]}
         else:
-            try:
-                subprocess.run(
-                    [str(bench_exe)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=env,
-                    timeout=float(run_timeout_s),
-                    creationflags=runtimes._win_creationflags(),
-                )
-            except Exception:
-                pass
+            for _ in range(2):
+                try:
+                    subprocess.run(
+                        [str(bench_exe)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        timeout=float(run_timeout_s),
+                        creationflags=runtimes._win_creationflags(),
+                    )
+                except Exception:
+                    break
 
             samples_us: list[float] = []
             timing_source = "process_wall"
@@ -758,10 +763,18 @@ def autotune_cuda_kernel(
         bench = res.get("benchmark") or {}
         passed = bool(res.get("success")) and bench.get("median_us") is not None
         median_us = round(float(bench["median_us"]), 3) if passed else None
+        bench_errs = bench.get("errors") or []
+        bench_err_str = "; ".join(str(e) for e in bench_errs) if bench_errs else ""
         raw_reason = (
             None
             if passed
-            else str(res.get("verify_output") or res.get("compiler_output") or res.get("error") or "Verification failed")
+            else str(
+                bench_err_str
+                or res.get("verify_output")
+                or res.get("compiler_output")
+                or res.get("error")
+                or "Verification failed"
+            )
         )
         capped_reason = (
             raw_reason[:240].rstrip() + "..."

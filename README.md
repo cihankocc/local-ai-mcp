@@ -18,9 +18,9 @@ Antigravity ajanını doğrudan yereldeki **NVIDIA GPU (6 GB VRAM)** donanımın
 5. **Antigravity İnteraktif MCP App Kontrol Paneli (`local_ai_dashboard`)**
    - `ui://local-ai/dashboard.html` üzerinden yan panel (`aux_pane`) ve sol menüde (`global`) canlı açılır: GPU VRAM barı & Ollama boşaltma, interaktif **SVG AST Çağrı Grafı** (tıkla -> Antigravity yan panelde dosyayı aç / prompt'a bağla), **Hibrit RAG + Q-Memory (+Q/-Q)** konsolu ve **C++/CUDA Lab** sonuç grafikleri.
 6. **Yerel LLM Çıkarımı (`Ollama` + `qwen2.5-coder:7b`) & Q-Learning Episodik Hafıza**
-   - 6 GB VRAM sınırına sığan `CREATE_NO_WINDOW` alt süreç hijyeni, tek bağlantılı toplu iş (`local_llm_batch`) ve FTS5 destekli offline Q-Memory (`memory_*`).
+   - 6 GB VRAM sınırına sığan `CREATE_NO_WINDOW` alt süreç hijyeni ve FTS5 destekli offline Q-Memory (`memory_*`).
 
-## Sunulan MCP Araçları (26 Model Aracı + 2 Uygulama Aracı + 1 UI Kaynağı)
+## Sunulan MCP Araçları (25 Model Aracı + 2 Uygulama Aracı + 1 UI Kaynağı)
 
 | Araç | Görev |
 | :--- | :--- |
@@ -33,10 +33,9 @@ Antigravity ajanını doğrudan yereldeki **NVIDIA GPU (6 GB VRAM)** donanımın
 | `rag_list_collections` | Mevcut RAG koleksiyonlarını listeler |
 | `rag_delete_collection` | Bir RAG koleksiyonunu ve FTS5/vektör kayıtlarını siler |
 | `local_llm_chat` | Yerel modele tekil sorgu atar (`ollama` varsayılan, `num_ctx` destekli) |
-| `local_llm_batch` | Liste halindeki öğelere tek HTTP istemcisiyle toplu işlem uygular |
 | `local_llm_unload` | Ollama modellerini GPU VRAM'den boşaltır |
 | `cuda_verify_kernel` | CUDA `.cu` çekirdeğini `nvcc --ptxas-options=-v` ile derler; register/spill/occupancy ve `cudaEvent` medyan süresini ölçer |
-| `cuda_autotune` | CUDA `#define` makro uzayını (`BLOCK_SIZE`, `TILE` vb.) `ptxas` + doğruluk kapısı + CUDA WOA surrogate ile optimize eder |
+| `cuda_autotune` | CUDA `#define` makro uzayını (`BLOCK_SIZE`, `TILE` vb.) `ptxas` + doğruluk kapısı + kesin NumPy IDW+UCB surrogate ile optimize eder |
 | `neurograph_verify_cpp` | C/C++ kodunu 2 aşamalı WSL GCC 15.2 (ASan/UBSan + temiz `-O3` ASM/benchmark + ön-derlemeli harness) hattından geçirir |
 | `cpp_autotune` | `#define` parametre uzayını ASan/UBSan güvenlik kapısı + gerçek `-O3` süre + kesin IDW+UCB surrogate ile otomatik optimize eder |
 | `neurograph_route` | Sistem/C/C++ sorgusunu NeuroGraph-DQ 3 adımlı kavram grafı ve Dijkstra ile yönlendirir |

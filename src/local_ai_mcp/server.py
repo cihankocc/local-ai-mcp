@@ -164,23 +164,6 @@ def local_llm_chat(
     )
 
 
-@mcp.tool(annotations=_RO)
-def local_llm_batch(
-    items: list[str],
-    instruction: str,
-    model: str = config.DEFAULT_CHAT_MODEL,
-    max_tokens_per_item: int = 256,
-) -> dict[str, Any]:
-    """Apply a repeated instruction over a list of text/code items using the local LLM."""
-    return runtimes.local_batch_process(
-        items=items,
-        instruction=instruction,
-        model=model,
-        backend="ollama",
-        max_tokens_per_item=max_tokens_per_item,
-    )
-
-
 @mcp.tool(annotations=_IDEMPOTENT_WRITE)
 def local_llm_unload() -> dict[str, Any]:
     """Unload Ollama models from GPU VRAM to free memory."""

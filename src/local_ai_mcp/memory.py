@@ -371,7 +371,8 @@ class EpisodicMemory:
                         cos = 1.0 / (1.0 + 0.25 * float(b_rank))
                     else:
                         continue
-                    if cos < 0.20 and b_rank is None:
+                    min_cos = 0.64 if dim >= 64 else 0.20
+                    if cos < min_cos and b_rank is None:
                         continue
                     bm25_bonus = (0.06 / (1.0 + float(b_rank))) if b_rank is not None else 0.0
                     score = 0.65 * cos + 0.25 * q_sig + 0.10 * recency + bm25_bonus

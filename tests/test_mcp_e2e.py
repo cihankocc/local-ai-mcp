@@ -28,7 +28,6 @@ EXPECTED_TOOLS = {
     "rag_list_collections",
     "rag_delete_collection",
     "local_llm_chat",
-    "local_llm_batch",
     "local_llm_unload",
     "neurograph_verify_cpp",
     "neurograph_route",

@@ -366,3 +366,34 @@ def test_import_aware_cross_file_disambiguation(tmp_path: Path) -> None:
     assert capped["impacted_count"] >= 2
     assert len(capped["impacted"]) == 1
     assert capped.get("truncated") is True
+
+
+def test_receiver_disambiguation_ignores_package_dir_name(tmp_path: Path) -> None:
+    repo = tmp_path / "pkg_disambig"
+    pkg = repo / "physics"
+    pkg.mkdir(parents=True)
+    (pkg / "TireThermalModel.kt").write_text(
+        "class TireThermalModel {\n    fun reset() {}\n}\n",
+        encoding="utf-8",
+    )
+    (pkg / "VehiclePhysics.kt").write_text(
+        "class VehiclePhysics {\n    fun reset() {}\n}\n",
+        encoding="utf-8",
+    )
+    (pkg / "PhysicsBenchmark.kt").write_text(
+        "class PhysicsBenchmark {\n"
+        "    fun runBench(physics: VehiclePhysics) {\n"
+        "        physics.reset()\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    graph = CodeGraphIndex(db_path=tmp_path / "pkg_dis.sqlite", embed_fn=_symbol_embed)
+    idx = graph.index_project(str(repo), project="pkg_dis")
+    assert idx["ok"] is True
+
+    vp_callers = {c["name"] for c in graph.blast_radius("VehiclePhysics.reset", project="pkg_dis")["impacted"]}
+    tt_callers = {c["name"] for c in graph.blast_radius("TireThermalModel.reset", project="pkg_dis")["impacted"]}
+    assert "runBench" in vp_callers
+    assert "runBench" not in tt_callers

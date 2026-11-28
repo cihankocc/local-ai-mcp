@@ -133,3 +133,36 @@ def test_memory_offline_fts5_fallback_and_lab_runs(tmp_path: Path) -> None:
     assert len(runs) == 1
     assert runs[0]["tool"] == "cuda_verify_kernel"
     assert runs[0]["summary"]["registers"] == 24
+
+
+def test_memory_high_dim_unrelated_noise_filtered(tmp_path: Path) -> None:
+    def high_dim_embed(texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for txt in texts:
+            v = [0.0] * 64
+            # Shared baseline cone (~0.55 cosine for unrelated texts, like nomic-embed)
+            for i in range(16):
+                v[i] = 1.0
+            if "filament" in txt.lower():
+                for i in range(16, 40):
+                    v[i] = 1.0
+            else:
+                for i in range(40, 56):
+                    v[i] = 1.0
+            out.append(v)
+        return out
+
+    mem = EpisodicMemory(db_path=tmp_path / "hd_brain.sqlite", embed_fn=high_dim_embed)
+    mem.record(
+        title="Filament GPU fence sync",
+        problem="Filament overlay hides before GPU frame completes",
+        solution="Wait on createFence before hiding loading overlay",
+        project="RealDrive",
+    )
+    noise = mem.recall("postgres vacuum deadlock transaction isolation", top_k=3)
+    assert noise["ok"] is True
+    assert noise["count"] == 0
+
+    hit = mem.recall("Filament GPU fence", top_k=3)
+    assert hit["ok"] is True
+    assert hit["count"] == 1

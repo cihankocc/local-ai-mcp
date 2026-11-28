@@ -677,26 +677,35 @@ class CodeGraphIndex:
                     return same_file[0]
                 return same_file[0] if same_file else _import_match()
 
-            # Named qualifier: match file stem, enclosing class/namespace segment, import hint, or unique symbol
+            # Named qualifier: match file stem, enclosing class/object owner ONLY
+            # (never intermediate package/directory segments), or unique owner suffix/prefix.
+            def _owner_name(qname: str) -> str:
+                segs = qname.split(".")
+                return segs[-2].lower() if len(segs) >= 2 else ""
+
             file_matches = [
                 sid for sid, rel, _ in candidates if Path(rel).stem.lower() == qual_low
             ]
             if len(file_matches) == 1:
                 return file_matches[0]
-            seg_matches = [
-                sid
-                for sid, _, qname in candidates
-                if any(seg.lower() == qual_low for seg in qname.split(".")[:-1])
+            owner_matches = [
+                sid for sid, _, qname in candidates if _owner_name(qname) == qual_low
             ]
-            if len(seg_matches) == 1:
-                return seg_matches[0]
+            if len(owner_matches) == 1:
+                return owner_matches[0]
+            if len(qual_low) >= 4:
+                affix_matches = [
+                    sid
+                    for sid, _, qname in candidates
+                    if _owner_name(qname).endswith(qual_low)
+                    or _owner_name(qname).startswith(qual_low)
+                ]
+                if len(affix_matches) == 1:
+                    return affix_matches[0]
             if file_matches:
                 return file_matches[0]
-            if seg_matches:
-                return seg_matches[0]
-            imp_id = _import_match()
-            if imp_id is not None:
-                return imp_id
+            if owner_matches:
+                return owner_matches[0]
             return candidates[0][0] if len(candidates) == 1 else None
 
         # Unqualified call: same class -> same file -> unique symbol -> unique import match -> unique dir symbol
